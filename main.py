@@ -14,6 +14,7 @@
 import os
 import re
 import io
+import html
 import json
 import random
 import string
@@ -386,6 +387,33 @@ def get_store_data():
 def update_store_data(new_data):
     with _store_lock:
         save_json_file(STORE_DATA_PATH, new_data)
+
+def get_package_description(pkg):
+    """Return independent package description without falling back to product description."""
+    if not pkg or not isinstance(pkg, dict):
+        return ""
+    return (pkg.get("desc") or pkg.get("description") or "").strip()
+
+def set_package_description(prod_key, pkg_id, new_desc, *, store_loader=None, store_saver=None):
+    """Add, update, or remove a single package's description independently without altering product description."""
+    loader = store_loader or get_store_data
+    saver = store_saver or update_store_data
+    store = loader() or {}
+    prod = store.get(prod_key)
+    if not prod:
+        return False, None, None, "المنتج غير موجود."
+    pkg = next((p for p in prod.get("packages", []) if p.get("id") == pkg_id), None)
+    if not pkg:
+        return False, prod, None, "الباقة غير موجودة."
+    cleaned = (new_desc or "").strip()
+    if cleaned:
+        pkg["desc"] = cleaned
+        pkg["description"] = cleaned
+    else:
+        pkg["desc"] = ""
+        pkg.pop("description", None)
+    saver(store)
+    return True, prod, pkg, ""
 
 def get_user_roles():
     with _roles_lock:
@@ -1428,7 +1456,8 @@ def handle_package_view(call):
         cashback_amt = get_package_cashback(pkg, user_id=user_id) if role == "customer" else Decimal("0")
         cashback_notice = f"\n🎁 <b>كاش باك فوري:</b> {format_currency(cashback_amt)} يُضاف لمحفظتك بعد تأكيد الطلب!\n" if (cashback_amt > Decimal("0") and role == "customer") else ""
 
-        pkg_desc = pkg.get("desc") or pkg.get("description") or ""
+        pkg_desc = get_package_description(pkg)
+        pkg_desc_block = f"📝 <b>الوصف والضمان:</b>\n{html.escape(pkg_desc)}\n" if pkg_desc else ""
 
         caption = (
             f"🛍 <b>{prod.get('name', '')}</b>\n"
@@ -1436,7 +1465,7 @@ def handle_package_view(call):
             f"💰 <b>{price_info.get('display', '')}</b>\n"
             f"{extra_info}"
             f"{cashback_notice}"
-            f"📝 <b>الوصف والضمان:</b>\n{pkg_desc}\n"
+            f"{pkg_desc_block}"
             f"{email_notice}"
         )
 
@@ -2549,6 +2578,9 @@ def build_admin_main_keyboard():
         types.InlineKeyboardButton("🎛️ توفر الباقات الفردية", callback_data="adm_tier_availability")
     )
     markup.add(
+        types.InlineKeyboardButton("✏️ تعديل وصف الباقة", callback_data="adm_edit_pkg_desc")
+    )
+    markup.add(
         types.InlineKeyboardButton("📢 إذاعة جماعية", callback_data="adm_broadcast")
     )
     markup.add(
@@ -2781,6 +2813,7 @@ def handle_adm_choose_price_tier(call):
         types.InlineKeyboardButton("💼 تعديل سعر التاجر (Reseller)", callback_data=f"adm_setprice:{prod_key}:{pkg_id}:reseller_price"),
         types.InlineKeyboardButton("🤝 تعديل سعر الصديق (Friend)", callback_data=f"adm_setprice:{prod_key}:{pkg_id}:friend_price"),
         types.InlineKeyboardButton("🎁 تعديل كاش باك الباقة (Cashback)", callback_data=f"adm_setprice:{prod_key}:{pkg_id}:cashback"),
+        types.InlineKeyboardButton("✏️ تعديل وصف الباقة", callback_data=f"adm_pkg_desc_pick:{prod_key}:{pkg_id}"),
         types.InlineKeyboardButton("🔙 رجوع للباقات", callback_data=f"adm_price_prod_{prod_key}")
     )
     safe_edit_message_text(call, text, reply_markup=markup)
@@ -3593,6 +3626,142 @@ def handle_adm_edit_desc_prompt(call):
         "أو أرسل /cancel للإلغاء:"
     )
     bot.answer_callback_query(call.id)
+
+# 7.1b Individual Package Description Editing
+@bot.callback_query_handler(func=lambda c: c.data == "adm_edit_pkg_desc")
+@safe_callback
+def handle_adm_edit_pkg_desc_products(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ غير مصرح لك بهذا الإجراء.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    store = get_store_data() or {}
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for k, p in store.items():
+        pkg_count = len(p.get("packages", []))
+        markup.add(types.InlineKeyboardButton(
+            f"📦 {p['name']} ({pkg_count} باقة)",
+            callback_data=f"adm_pkg_desc_prod:{k}"
+        ))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main"))
+    safe_edit_message_text(
+        call,
+        "✏️ <b>تعديل وصف الباقة</b>\n\nاختر المنتج الذي يحتوي على الباقة المراد تعديل وصفها:",
+        reply_markup=markup
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_pkg_desc_prod:"))
+@safe_callback
+def handle_adm_edit_pkg_desc_packages(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ غير مصرح لك بهذا الإجراء.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    prod_key = call.data.split(":", 1)[1]
+    store = get_store_data() or {}
+    prod = store.get(prod_key)
+    if not prod:
+        bot.answer_callback_query(call.id, "المنتج غير موجود.", show_alert=True)
+        return
+    packages = prod.get("packages", [])
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for pkg in packages:
+        has_desc = bool(get_package_description(pkg))
+        badge = "📝" if has_desc else "▫️"
+        markup.add(types.InlineKeyboardButton(
+            f"{badge} {pkg.get('label', pkg.get('id'))}",
+            callback_data=f"adm_pkg_desc_pick:{prod_key}:{pkg['id']}"
+        ))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع للمنتجات", callback_data="adm_edit_pkg_desc"))
+    safe_edit_message_text(
+        call,
+        f"✏️ <b>تعديل وصف باقات: {html.escape(prod.get('name', prod_key))}</b>\n\n"
+        "اختر الباقة لعرض وصفها الحالي أو تعديله أو حذفه (📝 = يوجد وصف، ▫️ = بدون وصف):",
+        reply_markup=markup
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_pkg_desc_pick:"))
+@safe_callback
+def handle_adm_edit_pkg_desc_prompt(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ غير مصرح لك بهذا الإجراء.", show_alert=True)
+        return
+    parts = call.data.split(":", 2)
+    if len(parts) < 3:
+        bot.answer_callback_query(call.id, "بيانات غير صالحة.", show_alert=True)
+        return
+    _, prod_key, pkg_id = parts
+    store = get_store_data() or {}
+    prod = store.get(prod_key)
+    pkg = next((p for p in prod.get("packages", []) if p.get("id") == pkg_id), None) if prod else None
+    if not prod or not pkg:
+        bot.answer_callback_query(call.id, "الباقة غير موجودة.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id)
+    admin_action_states[call.from_user.id] = {
+        "action": "edit_package_description",
+        "prod_key": prod_key,
+        "pkg_id": pkg_id,
+    }
+    current_desc = get_package_description(pkg)
+    current_display = html.escape(current_desc) if current_desc else "<i>لا يوجد وصف مخصص لهذه الباقة حالياً.</i>"
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    if current_desc:
+        markup.add(types.InlineKeyboardButton("🗑️ حذف وصف الباقة", callback_data=f"adm_pkg_desc_clear:{prod_key}:{pkg_id}"))
+    markup.add(
+        types.InlineKeyboardButton("🔙 رجوع للباقات", callback_data=f"adm_pkg_desc_prod:{prod_key}"),
+        types.InlineKeyboardButton("❌ إلغاء", callback_data="adm_pkg_desc_cancel"),
+    )
+    bot.send_message(
+        call.message.chat.id,
+        f"✏️ <b>تعديل وصف الباقة</b>\n"
+        f"🛍 <b>المنتج:</b> {html.escape(prod.get('name', prod_key))}\n"
+        f"📦 <b>الباقة:</b> {html.escape(pkg.get('label', pkg_id))}\n\n"
+        f"📝 <b>الوصف الحالي للباقة:</b>\n{current_display}\n\n"
+        "✍️ أرسل الآن <b>الوصف الجديد للباقة</b> (يدعم الأسطر المتعددة والإيموجي والعربية والإنجليزية)،\n"
+        "أو أرسل <code>/clear</code> لحذف الوصف، أو <code>/cancel</code> للإلغاء:",
+        reply_markup=markup,
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_pkg_desc_clear:"))
+@safe_callback
+def handle_adm_edit_pkg_desc_clear(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ غير مصرح لك بهذا الإجراء.", show_alert=True)
+        return
+    parts = call.data.split(":", 2)
+    if len(parts) < 3:
+        bot.answer_callback_query(call.id, "بيانات غير صالحة.", show_alert=True)
+        return
+    _, prod_key, pkg_id = parts
+    admin_action_states.pop(call.from_user.id, None)
+    ok, prod, pkg, err = set_package_description(prod_key, pkg_id, "")
+    if not ok:
+        bot.answer_callback_query(call.id, err, show_alert=True)
+        return
+    bot.answer_callback_query(call.id, "تم حذف وصف الباقة بنجاح.")
+    safe_edit_message_text(
+        call,
+        f"✅ <b>تم حذف وصف الباقة بنجاح!</b>\n"
+        f"🛍 المنتج: <b>{html.escape(prod.get('name', prod_key))}</b>\n"
+        f"📦 الباقة: <b>{html.escape(pkg.get('label', pkg_id))}</b>\n\n"
+        "<i>ظل وصف المنتج العام وباقي الباقات دون أي تغيير.</i>",
+        reply_markup=types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("🔙 رجوع لباقات المنتج", callback_data=f"adm_pkg_desc_prod:{prod_key}")
+        ),
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_pkg_desc_cancel")
+@safe_callback
+def handle_adm_edit_pkg_desc_cancel(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ غير مصرح لك بهذا الإجراء.", show_alert=True)
+        return
+    admin_action_states.pop(call.from_user.id, None)
+    bot.answer_callback_query(call.id, "تم الإلغاء.")
+    handle_adm_edit_pkg_desc_products(call)
 
 # 7.2 Product Photo Management
 @bot.callback_query_handler(func=lambda c: c.data == "adm_manage_photos")
@@ -4501,6 +4670,9 @@ def handle_adm_del_admin_exec(call):
 # ================= Admin Text Input Router =================
 def handle_admin_text_inputs(message):
     admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        admin_action_states.pop(admin_id, None)
+        return
     state = admin_action_states.get(admin_id)
     if not state:
         return
@@ -4642,6 +4814,39 @@ def handle_admin_text_inputs(message):
             f"✅ تم تحديث وصف المنتج <b>{prod['name']}</b> بنجاح!\n\n"
             f"📝 <b>الوصف الجديد:</b>\n{new_desc}"
         )
+        return
+
+    if action == "edit_package_description":
+        prod_key = state["prod_key"]
+        pkg_id = state["pkg_id"]
+        admin_action_states.pop(admin_id, None)
+
+        new_desc = "" if text.lower() == "/clear" else text
+        ok, prod, pkg, err = set_package_description(prod_key, pkg_id, new_desc)
+        if not ok:
+            bot.reply_to(message, f"⚠️ {err}")
+            return
+
+        markup = types.InlineKeyboardMarkup(row_width=1).add(
+            types.InlineKeyboardButton("🔙 رجوع لباقات المنتج", callback_data=f"adm_pkg_desc_prod:{prod_key}")
+        )
+        if new_desc:
+            bot.reply_to(
+                message,
+                f"✅ <b>تم تحديث وصف الباقة بنجاح!</b>\n\n"
+                f"🛍 <b>المنتج:</b> {html.escape(prod.get('name', prod_key))}\n"
+                f"📦 <b>الباقة:</b> {html.escape(pkg.get('label', pkg_id))}\n\n"
+                f"📝 <b>الوصف الجديد:</b>\n{html.escape(new_desc)}",
+                reply_markup=markup,
+            )
+        else:
+            bot.reply_to(
+                message,
+                f"✅ <b>تم حذف وصف الباقة بنجاح!</b>\n\n"
+                f"🛍 <b>المنتج:</b> {html.escape(prod.get('name', prod_key))}\n"
+                f"📦 <b>الباقة:</b> {html.escape(pkg.get('label', pkg_id))}",
+                reply_markup=markup,
+            )
         return
 
     if action == "create_coupon_step1":
