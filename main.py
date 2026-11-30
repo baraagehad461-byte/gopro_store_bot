@@ -165,7 +165,7 @@ def generate_order_ref():
     chars = "".join(random.choices(string.digits, k=5))
     return f"ORD-{chars}"
 
-def initialize_database()
+_ext = None
 
 # ================= User Tracking & Profile Helpers =================
 def save_or_update_user(user_id, username=None, first_name=None, last_name=None):
@@ -196,7 +196,19 @@ def track_user_activity(from_user):
         first_name=getattr(from_user, 'first_name', None),
         last_name=getattr(from_user, 'last_name', None)
     )
-:
+    if _ext is not None:
+        try:
+            _ext.analytics.record_user_event(
+                from_user.id,
+                username=getattr(from_user, 'username', None),
+                first_name=getattr(from_user, 'first_name', None),
+                last_name=getattr(from_user, 'last_name', None),
+            )
+            _ext.referrals.increment_referred_activity(from_user.id)
+        except Exception as e:
+            print(f"Error in extension analytics tracking: {e}")
+
+def initialize_database():
     with database_connection() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("""
@@ -727,9 +739,12 @@ def get_main_menu_keyboard(user_id):
     orders_btn = types.KeyboardButton("📦 سجل مشترياتي")
     wallet_btn = types.KeyboardButton("💰 محفظتي")
     account_btn = types.KeyboardButton("👤 بيانات حسابي / ID")
+    referrals_btn = types.KeyboardButton("🎁 الإحالات والدعوات")
+    rewards_btn = types.KeyboardButton("🏆 المكافآت والتفعيل بالدعوات")
     support_btn = types.KeyboardButton("💬 الدعم الفني")
     markup.add(browse_btn, orders_btn)
     markup.add(wallet_btn, account_btn)
+    markup.add(referrals_btn, rewards_btn)
     markup.add(support_btn)
     if is_admin(user_id):
         markup.add(types.KeyboardButton("🛠 لوحة الإدارة"))
@@ -928,7 +943,29 @@ def start_new_order(user_id, prod_key, pkg_id):
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     user_id = message.from_user.id
+    preexisting = False
+    if _ext is not None:
+        try:
+            preexisting = _ext.analytics.is_preexisting_user(user_id)
+        except Exception:
+            preexisting = False
     track_user_activity(message.from_user)
+
+    # Referral deep-link attribution (/start ref_<CODE>)
+    msg_text = (message.text or "").strip()
+    parts = msg_text.split(maxsplit=1)
+    if _ext is not None and len(parts) == 2 and parts[1].lower().startswith("ref_"):
+        try:
+            joined = is_user_subscribed(user_id)
+            _ext.referrals.register_referral_start(
+                referred_user_id=user_id,
+                ref_code=parts[1],
+                is_existing_user=preexisting,
+                is_group_verified=joined,
+            )
+        except Exception as ref_err:
+            print(f"Referral attribution error: {ref_err}")
+
     if not is_admin(user_id) and not is_user_subscribed(user_id):
         send_force_join_message(message.chat.id)
         return
@@ -1208,6 +1245,11 @@ def handle_check_join_callback(call):
     user_id = call.from_user.id
     track_user_activity(call.from_user)
     if is_user_subscribed(user_id):
+        if _ext is not None:
+            try:
+                _ext.referrals.mark_user_group_verified(user_id)
+            except Exception:
+                pass
         bot.answer_callback_query(call.id, "✅ تم التحقق بنجاح، مرحباً بك في المتجر!", show_alert=False)
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -1468,6 +1510,11 @@ def handle_cancel_order(call):
     request_id = int(call.data.replace("cancel_order_", ""))
     with database_connection() as conn:
         conn.execute("UPDATE payment_requests SET status = 'cancelled', updated_at = ? WHERE id = ?", (utc_now(), request_id))
+    if _ext is not None:
+        try:
+            _ext.referrals.release_reserved_discount(request_id)
+        except Exception:
+            pass
     clear_db_user_state(user_id)
     bot.edit_message_text("❌ تم إلغاء الطلب بنجاح. يمكنك بدء طلب جديد في أي وقت.", chat_id=call.message.chat.id, message_id=call.message.message_id)
     bot.answer_callback_query(call.id, "تم الإلغاء")
@@ -1547,6 +1594,12 @@ def handle_use_coupon_click(call):
     bot.send_message(call.message.chat.id, "🎟 أرسل كود الخصم الآن في رسالة:")
     bot.answer_callback_query(call.id)
 
+def proceed_after_coupon_step(user_id, state, chat_id, message_id=None):
+    if _ext is not None and _ext.telegram_ui is not None:
+        _ext.telegram_ui.offer_referral_discount_or_proceed(user_id, state, chat_id, message_id)
+    else:
+        proceed_to_payment_or_wallet(user_id, state, chat_id, message_id)
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("skip_coupon_"))
 @safe_callback
 def handle_skip_coupon_click(call):
@@ -1557,7 +1610,7 @@ def handle_skip_coupon_click(call):
         bot.answer_callback_query(call.id, "انتهت الجلسة.")
         return
 
-    proceed_to_payment_or_wallet(user_id, state, call.message.chat.id, call.message.message_id)
+    proceed_after_coupon_step(user_id, state, call.message.chat.id, call.message.message_id)
     bot.answer_callback_query(call.id)
 
 def proceed_to_payment_or_wallet(user_id, state, chat_id, message_id=None):
@@ -1708,7 +1761,7 @@ def apply_coupon_to_order(user_id, state, code, chat_id):
         f"✂️ قيمة الخصم: <b>-{format_currency(discount)}</b>\n"
         f"💵 الإجمالي بعد الخصم: <b>{format_currency(final_total)}</b>"
     )
-    proceed_to_payment_or_wallet(user_id, state, chat_id)
+    proceed_after_coupon_step(user_id, state, chat_id)
 
 def show_payment_instructions(user_id, state, chat_id):
     total_amt = Decimal(str(state.get("total_amount", 0)))
@@ -1874,10 +1927,27 @@ def handle_receipt_photo(message):
 @bot.message_handler(content_types=["text"])
 def handle_text_messages(message):
     user_id = message.from_user.id
+    track_user_activity(message.from_user)
     text = (message.text or "").strip()
 
     if text.startswith("/wallet"):
         handle_my_wallet(message)
+        return
+
+    if text in ("🎁 الإحالات والدعوات", "الإحالات والدعوات", "/referrals"):
+        if not is_admin(user_id) and not is_user_subscribed(user_id):
+            send_force_join_message(message.chat.id)
+            return
+        if _ext is not None and _ext.telegram_ui is not None:
+            _ext.telegram_ui.show_customer_referrals(message.chat.id, user_id)
+        return
+
+    if text in ("🏆 المكافآت والتفعيل بالدعوات", "المكافآت والتفعيل بالدعوات", "/rewards"):
+        if not is_admin(user_id) and not is_user_subscribed(user_id):
+            send_force_join_message(message.chat.id)
+            return
+        if _ext is not None and _ext.telegram_ui is not None:
+            _ext.telegram_ui.show_customer_rewards(message.chat.id, user_id)
         return
 
     # Admin command intercept
@@ -1887,6 +1957,11 @@ def handle_text_messages(message):
 
     if text.startswith("/cancel"):
         if user_id in user_states:
+            if _ext is not None:
+                try:
+                    _ext.referrals.release_reserved_discount(user_states[user_id]["request_id"])
+                except Exception:
+                    pass
             clear_db_user_state(user_id)
             bot.reply_to(message, "تم إلغاء طلبك الحالي بنجاح.")
         if user_id in admin_action_states:
@@ -1895,6 +1970,8 @@ def handle_text_messages(message):
         return
 
     if user_id in admin_action_states:
+        if _ext is not None and _ext.telegram_ui is not None and _ext.telegram_ui.handle_admin_text_state(message):
+            return
         handle_admin_text_inputs(message)
         return
 
@@ -1916,7 +1993,7 @@ def handle_text_messages(message):
     # Step: coupon code
     if step == "awaiting_coupon_code":
         if text.startswith("/skip"):
-            show_payment_instructions(user_id, state, message.chat.id)
+            proceed_after_coupon_step(user_id, state, message.chat.id)
             return
         apply_coupon_to_order(user_id, state, text, message.chat.id)
         return
@@ -2337,6 +2414,33 @@ def handle_admin_accept(call):
     # إرسال تنبيه فوري مصحوب بصوت للعميل
     notify_customer_status_change(row, "accepted")
 
+    if _ext is not None:
+        try:
+            _ext.referrals.consume_reserved_discount(request_id, order_ref)
+            _ext.referrals.mark_user_qualifying_purchase(user_id)
+            if _ext.fulfillment.has_active_mappings(row["product_key"], row["package_key"]):
+                store = get_store_data() or {}
+                prod = store.get(row["product_key"], {})
+                selling_num = float(parse_price_amount(row["total_amount"]) or Decimal("0"))
+                api_order_id = _ext.fulfillment.create_order_record(
+                    order_ref=order_ref,
+                    source="telegram",
+                    local_product_key=row["product_key"],
+                    local_package_id=row["package_key"] or "",
+                    product_name=prod.get("name", row["product_key"]),
+                    package_name=row["package_name"] or "",
+                    quantity=int(row["quantity"] or 1),
+                    selling_price=selling_num,
+                    payment_status="payment_confirmed",
+                    legacy_request_id=request_id,
+                    customer_user_id=user_id,
+                    customer_email=row["customer_email"] or "",
+                    customer_phone=row["phone_number"] or "",
+                )
+                _ext.fulfillment.fulfill_order(api_order_id)
+        except Exception as ext_err:
+            print(f"Error in extension post-acceptance fulfillment: {ext_err}")
+
     # إظهار تنبيه Popup فوري للأدمن
     bot.answer_callback_query(
         call.id, 
@@ -2370,6 +2474,11 @@ def handle_admin_reject(call):
 
     # إرسال تنبيه فوري للعميل بسبب الرفض (إلغاء حجز المحفظة تلقائي)
     notify_customer_status_change(row, "rejected")
+    if _ext is not None:
+        try:
+            _ext.referrals.release_reserved_discount(request_id)
+        except Exception:
+            pass
 
     # إظهار تنبيه Popup فوري للأدمن
     bot.answer_callback_query(
@@ -2431,6 +2540,13 @@ def build_admin_main_keyboard():
     )
     markup.add(
         types.InlineKeyboardButton("📋 قائمة الانتظار (Waitlist)", callback_data="adm_view_waitlist")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🔌 إدارة الموردين والـ API", callback_data="ext_adm_api_hub"),
+        types.InlineKeyboardButton("📈 إحصائيات البوت", callback_data="ext_adm_analytics")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🎁 إدارة الإحالات والمكافآت", callback_data="ext_adm_referrals")
     )
     return markup
 
@@ -4803,6 +4919,43 @@ def handle_admin_text_inputs(message):
         )
         return
 
+# ================= Extension Modules Bootstrap =================
+def _ext_send_message(chat_id, text, reply_markup=None):
+    return send_instant_notification(chat_id, text, reply_markup=reply_markup, notification_type="ext_notification", loud=True)
+
+def _ext_wallet_credit(user_id, amount, description, order_ref):
+    return add_wallet_transaction(user_id, "referral_reward", amount, description, order_ref=order_ref)
+
+def setup_extensions():
+    global _ext
+    try:
+        from gopro_ext import initialize_extensions
+        _ext = initialize_extensions(
+            bot=bot,
+            get_store_data_fn=get_store_data,
+            get_user_roles_fn=get_user_roles,
+            parse_price_fn=parse_price_amount,
+            send_message_fn=_ext_send_message,
+            get_admin_ids_fn=get_all_admin_ids,
+            wallet_credit_fn=_ext_wallet_credit,
+            is_admin_fn=is_admin,
+            admin_action_states=admin_action_states,
+            safe_callback_decorator=safe_callback,
+            safe_edit_fn=safe_edit_message_text,
+            proceed_to_wallet_fn=proceed_to_payment_or_wallet,
+            user_states=user_states,
+            save_user_state_fn=save_db_user_state,
+            format_currency_fn=format_currency,
+            legacy_db_path=DB_PATH,
+        )
+        return _ext
+    except Exception as ext_init_err:
+        print(f"[Extensions] Safe fallback: extensions disabled due to startup error: {ext_init_err}")
+        _ext = None
+        return None
+
+setup_extensions()
+
 # ================= Entry Point =================
 if __name__ == "__main__":
     print("=" * 60)
@@ -4810,5 +4963,9 @@ if __name__ == "__main__":
     print(f"👑 Admin ID: {ADMIN_ID}")
     print(f"💰 Vodafone Cash: {VODAFONE_CASH}")
     print("=" * 60)
-    keep_alive()
+    if _ext is not None:
+        _ext.reconciler.start()
+        keep_alive(api_service=_ext.exported_api)
+    else:
+        keep_alive()
     bot.infinity_polling(skip_pending=True)

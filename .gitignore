@@ -1,0 +1,22 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets & environment files
+.env
+.env.*
+*.key
+*.pem
+
+# Runtime extension DB, temp files & logs
+gopro_extensions.sqlite3*
+*.tmp
+*.bak
+*.log
