@@ -741,11 +741,12 @@ def get_main_menu_keyboard(user_id):
     account_btn = types.KeyboardButton("👤 بيانات حسابي / ID")
     referrals_btn = types.KeyboardButton("🎁 الإحالات والدعوات")
     rewards_btn = types.KeyboardButton("🏆 المكافآت والتفعيل بالدعوات")
+    api_btn = types.KeyboardButton("🔑 إدارة API")
     support_btn = types.KeyboardButton("💬 الدعم الفني")
     markup.add(browse_btn, orders_btn)
     markup.add(wallet_btn, account_btn)
     markup.add(referrals_btn, rewards_btn)
-    markup.add(support_btn)
+    markup.add(api_btn, support_btn)
     if is_admin(user_id):
         markup.add(types.KeyboardButton("🛠 لوحة الإدارة"))
     return markup
@@ -1902,6 +1903,10 @@ def handle_receipt_photo(message):
         )
         return
 
+    if _ext is not None and _ext.telegram_ui is not None:
+        if _ext.telegram_ui.handle_customer_photo_state(message, get_all_admin_ids()):
+            return
+
     state = user_states.get(user_id)
     if not state or state.get("step") != "awaiting_receipt":
         return
@@ -1950,6 +1955,18 @@ def handle_text_messages(message):
             _ext.telegram_ui.show_customer_rewards(message.chat.id, user_id)
         return
 
+    if text in ("🔑 إدارة API", "إدارة API", "/api"):
+        if not is_admin(user_id) and not is_user_subscribed(user_id):
+            send_force_join_message(message.chat.id)
+            return
+        if _ext is not None and _ext.telegram_ui is not None:
+            _ext.telegram_ui.show_customer_api_menu(message.chat.id, user_id)
+        return
+
+    if _ext is not None and _ext.telegram_ui is not None:
+        if _ext.telegram_ui.handle_customer_text_state(message, vodafone_cash=VODAFONE_CASH):
+            return
+
     # Admin command intercept
     if text.startswith("/admin"):
         handle_admin_panel(message)
@@ -1974,6 +1991,10 @@ def handle_text_messages(message):
             return
         handle_admin_text_inputs(message)
         return
+
+    if _ext is not None and _ext.telegram_ui is not None:
+        if _ext.telegram_ui.handle_customer_photo_state(message, get_all_admin_ids()):
+            return
 
     state = user_states.get(user_id)
     if not state:

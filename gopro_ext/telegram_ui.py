@@ -11,6 +11,7 @@ from urllib.parse import quote_plus
 from telebot import types
 
 from .analytics import AnalyticsService
+from .central_wallet import FUNDING_MODE_LABELS, CentralWalletService
 from .exported_api import ExportedAPIService
 from .fulfillment import FulfillmentEngine
 from .referrals import ELIGIBILITY_MODE_LABELS, REWARD_TYPE_LABELS, ReferralService
@@ -59,6 +60,7 @@ class ExtensionTelegramUI:
         *,
         bot: Any,
         storage: ExtensionsStorage,
+        central_wallet: CentralWalletService,
         fulfillment: FulfillmentEngine,
         exported_api: ExportedAPIService,
         analytics: AnalyticsService,
@@ -76,6 +78,7 @@ class ExtensionTelegramUI:
     ) -> None:
         self.bot = bot
         self.storage = storage
+        self.central_wallet = central_wallet
         self.fulfillment = fulfillment
         self.exported_api = exported_api
         self.analytics = analytics
@@ -84,6 +87,7 @@ class ExtensionTelegramUI:
         self.get_store_data_fn = get_store_data_fn
         self.get_user_roles_fn = get_user_roles_fn
         self.admin_states = admin_action_states
+        self.customer_api_states: Dict[int, Dict[str, Any]] = {}
         self.safe_callback = safe_callback_decorator
         self.safe_edit = safe_edit_fn
         self.proceed_to_wallet_fn = proceed_to_wallet_fn
@@ -282,6 +286,69 @@ class ExtensionTelegramUI:
         self.bot.send_message(chat_id, text, reply_markup=markup)
 
     # ------------------------------------------------------------------
+    # Customer Self-Service API Menu ("🔑 إدارة API")
+    # ------------------------------------------------------------------
+    def show_customer_api_menu(self, chat_id: int, user_id: int, call: Any = None) -> None:
+        controls = self.exported_api.get_api_controls()
+        client = self.exported_api.get_client_by_telegram_user(user_id)
+        status_note = ""
+        if not controls["self_service_api_enabled"] and not client:
+            status_note = "\n⚠️ <i>التسجيل الذاتي معطل مؤقتاً من الإدارة.</i>\n"
+
+        if client:
+            st_map = {"approved": "🟢 معتمد", "pending": "⏳ بانتظار الموافقة", "suspended": "⛔ موقوف"}
+            st_txt = st_map.get(client.get("approval_status", "approved"), client.get("approval_status"))
+            key_state = "🟢 نشط" if (client["enabled"] and not client.get("revoked_at")) else "🔴 ملغي/معطل"
+            info_block = (
+                f"🆔 <b>حساب API:</b> <code>#{client['id']}</code> | {st_txt}\n"
+                f"🔑 <b>حالة المفتاح:</b> {key_state} (<code>{self._esc(client['key_prefix'])}...</code>)\n"
+                f"💰 <b>رصيد API:</b> <b>{client['balance']} {self._esc(client['currency'])}</b>\n"
+                f"🚦 <b>الحد اليومي:</b> {client.get('daily_order_limit') or 'غير مقيد'} | "
+                f"<b>الخصم الخاص:</b> {client.get('discount_percent') or 0}%\n"
+            )
+        else:
+            info_block = (
+                "لم تقم بإنشاء مفتاح API بعد.\n"
+                "اضغط <b>🆕 إنشاء مفتاح API</b> للبدء والربط مع موقعك أو بوتك أو تطبيقك.\n"
+            )
+
+        text = (
+            "🔑 <b>إدارة API | بوابة المطورين والعملاء</b>\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"{info_block}{status_note}"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            "اختر من الخيارات التالية:"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        if not client:
+            markup.add(types.InlineKeyboardButton("🆕 إنشاء مفتاح API", callback_data="cust_api_create"))
+        else:
+            if client.get("approval_status") == "approved":
+                markup.add(
+                    types.InlineKeyboardButton("🔄 تغيير مفتاح API", callback_data="cust_api_rotate"),
+                    types.InlineKeyboardButton("🚫 إلغاء مفتاح API", callback_data="cust_api_revoke"),
+                )
+            elif not client.get("enabled") and client.get("approval_status") == "approved":
+                markup.add(types.InlineKeyboardButton("🆕 إنشاء مفتاح API", callback_data="cust_api_create"))
+        markup.add(
+            types.InlineKeyboardButton("📦 المنتجات المتاحة للربط", callback_data="cust_api_products"),
+            types.InlineKeyboardButton("💰 رصيد حسابي", callback_data="cust_api_balance"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("💳 شحن الرصيد", callback_data="cust_api_topup"),
+            types.InlineKeyboardButton("📜 طلبات API", callback_data="cust_api_orders"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("🧾 سجل المعاملات", callback_data="cust_api_txs"),
+            types.InlineKeyboardButton("📖 شرح طريقة الربط", callback_data="cust_api_docs"),
+        )
+        markup.add(types.InlineKeyboardButton("🔄 تحديث", callback_data="cust_api_menu"))
+        if call:
+            self.safe_edit(call, text, reply_markup=markup)
+        else:
+            self.bot.send_message(chat_id, text, reply_markup=markup)
+
+    # ------------------------------------------------------------------
     # Admin Hub & Sub-Panels
     # ------------------------------------------------------------------
     def show_admin_api_hub(self, call: Any = None, chat_id: Optional[int] = None) -> None:
@@ -295,10 +362,14 @@ class ExtensionTelegramUI:
         text = (
             "🔌 <b>إدارة الموردين والـ API | المركز الموحد</b>\n"
             "━━━━━━━━━━━━━━━━━━━\n"
-            "تحكم كامل في الموردين الخارجيين، ربط المنتجات الفردية، الأرصدة، API العملاء، ومراقبة الطلبات."
+            "تحكم كامل في المحفظة المركزية، الموردين الخارجيين، ربط المنتجات الفردية، API العملاء، ومراقبة الطلبات."
             f"{warn}"
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            types.InlineKeyboardButton("🏦 المحفظة المركزية للموردين", callback_data="ext_adm_cw_menu"),
+            types.InlineKeyboardButton("⚙️ إعدادات API العملاء", callback_data="ext_adm_api_ctrl"),
+        )
         markup.add(
             types.InlineKeyboardButton("🏢 إدارة الموردين", callback_data="ext_adm_suppliers_0"),
             types.InlineKeyboardButton("🔗 ربط المنتجات بالموردين", callback_data="ext_adm_mappings_0"),
@@ -320,6 +391,86 @@ class ExtensionTelegramUI:
             self.safe_edit(call, text, reply_markup=markup)
         elif chat_id:
             self.bot.send_message(chat_id, text, reply_markup=markup)
+
+    def show_central_wallet_menu(self, call: Any) -> None:
+        w = self.central_wallet.get_wallet()
+        profits = self.central_wallet.get_profit_summary()
+        today_spend = self.central_wallet.get_today_spend()
+        auto_lbl = "🟢 مفعل" if w["auto_funding_enabled"] else "🔴 معطل (افتراضي)"
+        text = (
+            "🏦 <b>المحفظة المركزية للموردين | Central Supplier Wallet</b>\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"📒 <b>الرصيد المحاسبي الداخلي:</b> <b>{w['accounting_balance']:.2f} {self._esc(w['currency'])}</b>\n"
+            f"💵 <b>الأموال الفعلية المتاحة للدفع:</b> <b>{w['actual_available_funds']:.2f} {self._esc(w['currency'])}</b>\n"
+            f"🤖 <b>التمويل التلقائي العام:</b> {auto_lbl}\n"
+            f"📉 <b>إنفاق اليوم / الحد اليومي:</b> {today_spend:.2f} / {w['daily_spend_limit'] or 'غير مقيد'}\n"
+            f"🔝 <b>أقصى شحن تلقائي:</b> {w['max_auto_topup_amount'] or 'غير مقيد'} | <b>أقل هامش ربح:</b> {w['min_profit_margin']}\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"📊 <b>الأرباح ({profits['completed_count']} طلب مكتمل):</b>\n"
+            f"• المبيعات: {profits['total_selling']} | تكلفة الموردين: {profits['total_supplier_cost']}\n"
+            f"• الرسوم: {profits['total_fees']} | <b>صافي الربح: {profits['total_net_profit']} {self._esc(w['currency'])}</b>"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            types.InlineKeyboardButton("💰 تعديل الرصيد (محاسبي/فعلي)", callback_data="ext_adm_cw_adj"),
+            types.InlineKeyboardButton("⚙️ ضبط الحدود والربح", callback_data="ext_adm_cw_limits"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("🤖 تبديل التمويل التلقائي", callback_data="ext_adm_cw_tog_auto"),
+            types.InlineKeyboardButton("🏢 سياسات تمويل الموردين", callback_data="ext_adm_cw_sups"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("🧾 سجل المعاملات", callback_data="ext_adm_cw_txs_0"),
+            types.InlineKeyboardButton("💳 أرصدة الموردين", callback_data="ext_adm_sup_balances"),
+        )
+        markup.add(types.InlineKeyboardButton("🔙 رجوع لمركز الـ API", callback_data="ext_adm_api_hub"))
+        self.safe_edit(call, text, reply_markup=markup)
+
+    def show_central_wallet_suppliers(self, call: Any) -> None:
+        suppliers = self.fulfillment.list_suppliers(mask_secrets=True)
+        lines = ["🏢 <b>سياسات تمويل الموردين</b>", "━━━━━━━━━━━━━━━━━━━"]
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        if not suppliers:
+            lines.append("لا يوجد موردون مضافون حالياً.")
+        for s in suppliers:
+            mode_ar = FUNDING_MODE_LABELS.get(s.get("funding_mode", "prepaid_balance"), s.get("funding_mode", ""))
+            auto_ok = "🟢 مسموح" if s.get("auto_funding_allowed") else "🔴 معطل"
+            lines.append(
+                f"• <b>#{s['id']} {self._esc(s['name'])}</b>: {mode_ar} | التلقائي: {auto_ok} "
+                f"| حد يومي: {s.get('daily_spend_limit', 0)} | أقصى شحن: {s.get('max_auto_topup', 0)}"
+            )
+            markup.add(
+                types.InlineKeyboardButton(
+                    f"⚙️ ضبط تمويل: {s['name']}",
+                    callback_data=f"ext_adm_cw_sup_{s['id']}",
+                )
+            )
+        markup.add(types.InlineKeyboardButton("🔙 رجوع للمحفظة المركزية", callback_data="ext_adm_cw_menu"))
+        self.safe_edit(call, "\n".join(lines), reply_markup=markup)
+
+    def show_admin_api_controls(self, call: Any) -> None:
+        ctrl = self.exported_api.get_api_controls()
+        pending_cli = self.exported_api.list_pending_clients()
+        pending_topups = self.exported_api.list_pending_topups()
+        self_lbl = "🟢 مفعل" if ctrl["self_service_api_enabled"] else "🔴 معطل"
+        mode_lbl = "⚡ تلقائية (Auto)" if ctrl["self_service_api_approval_mode"] == "auto" else "🛡 يدوية (Manual)"
+        text = (
+            "⚙️ <b>إعدادات وضوابط API العملاء والتجار</b>\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"🔓 <b>التسجيل الذاتي للعملاء:</b> {self_lbl}\n"
+            f"📝 <b>سياسة الموافقة على التسجيل:</b> {mode_lbl}\n"
+            f"⏳ <b>طلبات تفعيل API معلقة:</b> <b>{len(pending_cli)}</b>\n"
+            f"💳 <b>طلبات شحن رصيد API معلقة:</b> <b>{len(pending_topups)}</b>\n"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            types.InlineKeyboardButton("🔄 تفعيل/إيقاف التسجيل الذاتي", callback_data="ext_adm_ctrl_tog_self"),
+            types.InlineKeyboardButton("🔀 تبديل الموافقة (تلقائية / يدوية)", callback_data="ext_adm_ctrl_tog_mode"),
+            types.InlineKeyboardButton(f"⏳ مراجعة طلبات التفعيل ({len(pending_cli)})", callback_data="ext_adm_ctrl_pend_cli"),
+            types.InlineKeyboardButton(f"💳 مراجعة طلبات الشحن ({len(pending_topups)})", callback_data="ext_adm_ctrl_pend_top"),
+            types.InlineKeyboardButton("🔙 رجوع لمركز الـ API", callback_data="ext_adm_api_hub"),
+        )
+        self.safe_edit(call, text, reply_markup=markup)
 
     def show_suppliers_list(self, call: Any, page: int = 0) -> None:
         suppliers = self.fulfillment.list_suppliers(mask_secrets=True)
@@ -527,10 +678,11 @@ class ExtensionTelegramUI:
             f"🔑 <b>عميل API #{c['id']}: {self._esc(c['client_name'])}</b>\n"
             "━━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>بادئة المفتاح:</b> <code>{self._esc(c['key_prefix'])}...</code>\n"
-            f"🔌 <b>الحالة:</b> {'🟢 مفعل' if (c['enabled'] and not c.get('revoked_at')) else '🔴 معطل/ملغي'}\n"
+            f"🔌 <b>الحالة:</b> {'🟢 مفعل' if (c['enabled'] and not c.get('revoked_at')) else '🔴 معطل/ملغي'} "
+            f"({self._esc(c.get('approval_status', 'approved'))})\n"
             f"💳 <b>سياسة الدفع:</b> {self._esc(c['payment_policy'])}\n"
-            f"💰 <b>الرصيد:</b> <b>{c['balance']} {self._esc(c['currency'])}</b> (حد آجل: {c['credit_limit']})\n"
-            f"🚦 <b>الحد الأقصى للطلبات:</b> {c['rate_limit_per_min']}/دقيقة\n"
+            f"💰 <b>الرصيد:</b> <b>{c['balance']} {self._esc(c['currency'])}</b> (أدنى رصيد: {c.get('min_balance_required', 0)})\n"
+            f"🚦 <b>الحدود:</b> {c['rate_limit_per_min']}/دقيقة | حد يومي: {c.get('daily_order_limit', 0) or 'غير مقيد'} | خصم: {c.get('discount_percent', 0)}%\n"
             f"📦 <b>المنتجات المصرح بها:</b> {'الكل' if c['allow_all_products'] else f'{len(perms)} صلاحية مخصصة'}\n"
             + (f"🔔 <b>Webhook:</b> <code>{self._esc(c['webhook_url'])}</code>\n" if c.get("webhook_url") else "")
         )
@@ -538,6 +690,10 @@ class ExtensionTelegramUI:
         markup.add(
             types.InlineKeyboardButton("💰 شحن/تعديل رصيد", callback_data=f"ext_adm_cli_bal_{client_id}"),
             types.InlineKeyboardButton("📦 صلاحيات المنتجات والأسعار", callback_data=f"ext_adm_cli_perms_{client_id}"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("⚙️ ضبط الحدود والخصم", callback_data=f"ext_adm_cli_lim_{client_id}"),
+            types.InlineKeyboardButton("⏸ تعليق/إلغاء تعليق", callback_data=f"ext_adm_cli_susp_{client_id}"),
         )
         markup.add(
             types.InlineKeyboardButton("🔄 تدوير المفتاح (Rotate)", callback_data=f"ext_adm_cli_rot_{client_id}"),
@@ -1516,6 +1672,441 @@ class ExtensionTelegramUI:
             call.data = "ext_adm_ref_audit"
             _adm_ref_audit(call)
 
+        # ---- Customer Self-Service API Callbacks ----
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_menu")
+        @self.safe_callback
+        def _cust_api_menu(call):
+            bot.answer_callback_query(call.id)
+            self.show_customer_api_menu(call.message.chat.id, call.from_user.id, call=call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_create")
+        @self.safe_callback
+        def _cust_api_create(call):
+            uid = call.from_user.id
+            name = call.from_user.first_name or f"User-{uid}"
+            ok, msg_txt, data = self.exported_api.register_self_service_client(uid, name)
+            bot.answer_callback_query(call.id, "تم التنفيذ" if ok else "تنبيه", show_alert=False)
+            if ok and data and data.get("api_key"):
+                bot.send_message(
+                    call.message.chat.id,
+                    f"🎉 <b>{self._esc(msg_txt)}</b>\n\n"
+                    f"🔑 <b>مفتاح الـ API الخاص بك (يظهر مرة واحدة فقط في هذه المحادثة الخاصة):</b>\n"
+                    f"<code>{self._esc(data['api_key'])}</code>\n\n"
+                    "⚠️ انسخه واحفظه في مكان آمن الآن. يمكنك تغييره أو إلغاؤه في أي وقت.",
+                )
+            else:
+                bot.send_message(call.message.chat.id, self._esc(msg_txt))
+            self.show_customer_api_menu(call.message.chat.id, uid)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_rotate")
+        @self.safe_callback
+        def _cust_api_rotate(call):
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            markup.add(
+                types.InlineKeyboardButton("✅ تأكيد تغيير المفتاح", callback_data="cust_api_rotate_exec"),
+                types.InlineKeyboardButton("❌ إلغاء", callback_data="cust_api_menu"),
+            )
+            bot.answer_callback_query(call.id)
+            self.safe_edit(
+                call,
+                "⚠️ <b>تأكيد تغيير مفتاح API</b>\n\n"
+                "سيتم إبطال المفتاح السابق فوراً وإصدار مفتاح جديد، مع الحفاظ الكامل على رصيدك وطلباتك وبياناتك.",
+                reply_markup=markup,
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_rotate_exec")
+        @self.safe_callback
+        def _cust_api_rotate_exec(call):
+            uid = call.from_user.id
+            ok, msg_txt, data = self.exported_api.customer_rotate_key(uid)
+            bot.answer_callback_query(call.id, "تم التغيير" if ok else "تعذر")
+            if ok and data and data.get("api_key"):
+                bot.send_message(
+                    call.message.chat.id,
+                    f"🔄 <b>{self._esc(msg_txt)}</b>\n\n"
+                    f"🔑 <b>المفتاح الجديد (يظهر مرة واحدة فقط):</b>\n"
+                    f"<code>{self._esc(data['api_key'])}</code>",
+                )
+            else:
+                bot.send_message(call.message.chat.id, self._esc(msg_txt))
+            self.show_customer_api_menu(call.message.chat.id, uid)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_revoke")
+        @self.safe_callback
+        def _cust_api_revoke(call):
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            markup.add(
+                types.InlineKeyboardButton("🚫 نعم، إلغاء المفتاح", callback_data="cust_api_revoke_exec"),
+                types.InlineKeyboardButton("❌ تراجع", callback_data="cust_api_menu"),
+            )
+            bot.answer_callback_query(call.id)
+            self.safe_edit(
+                call,
+                "⚠️ <b>تأكيد إلغاء مفتاح API</b>\n\nسيتم إيقاف المفتاح الحالي فوراً ولن تتأثر بياناتك أو رصيدك.",
+                reply_markup=markup,
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_revoke_exec")
+        @self.safe_callback
+        def _cust_api_revoke_exec(call):
+            uid = call.from_user.id
+            ok, msg_txt = self.exported_api.customer_revoke_key(uid)
+            bot.answer_callback_query(call.id, "تم الإلغاء" if ok else "تنبيه")
+            bot.send_message(call.message.chat.id, self._esc(msg_txt))
+            self.show_customer_api_menu(call.message.chat.id, uid)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_products")
+        @self.safe_callback
+        def _cust_api_products(call):
+            uid = call.from_user.id
+            bot.answer_callback_query(call.id)
+            client = self.exported_api.get_client_by_telegram_user(uid)
+            if not client:
+                bot.send_message(call.message.chat.id, "⚠️ أنشئ مفتاح API أولاً لعرض المنتجات المصرح لك بها.")
+                return
+            catalog = self.exported_api.get_authorized_catalog(client)
+            lines = ["📦 <b>المنتجات والباقات المتاحة للربط عبر API:</b>", "━━━━━━━━━━━━━━━━━━━"]
+            if not catalog:
+                lines.append("لا توجد منتجات مخصصة لحسابك حالياً.")
+            for prod in catalog[:15]:
+                lines.append(f"\n🔹 <b>{self._esc(prod['name'])}</b> (<code>product_id: {self._esc(prod['product_id'])}</code>)")
+                for v in prod.get("variants", [])[:8]:
+                    email_req = " | 📧 يتطلب إيميل" if v.get("requires_email") else ""
+                    lines.append(
+                        f"   • {self._esc(v['label'])} | <code>package_id: {self._esc(v['package_id'])}</code> "
+                        f"| السعر: <b>{v['price']} {self._esc(v['currency'])}</b>{email_req}"
+                    )
+            bot.send_message(call.message.chat.id, "\n".join(lines))
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_balance")
+        @self.safe_callback
+        def _cust_api_balance(call):
+            uid = call.from_user.id
+            bot.answer_callback_query(call.id)
+            client = self.exported_api.get_client_by_telegram_user(uid)
+            if not client:
+                bot.send_message(call.message.chat.id, "⚠️ لا يوجد لديك حساب API مسجل بعد.")
+                return
+            bot.send_message(
+                call.message.chat.id,
+                f"💰 <b>رصيد حساب API الخاص بك</b>\n"
+                "━━━━━━━━━━━━━━━━━━━\n"
+                f"💵 <b>الرصيد المتاح:</b> <b>{client['balance']} {self._esc(client['currency'])}</b>\n"
+                f"🛡 <b>الحد الأدنى المطلوب للطلب:</b> {client.get('min_balance_required', 0)} {self._esc(client['currency'])}\n"
+                f"🚦 <b>الحد اليومي للطلبات:</b> {client.get('daily_order_limit') or 'غير مقيد'}\n"
+                f"🏷 <b>نسبة الخصم الخاصة:</b> {client.get('discount_percent') or 0}%",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_topup")
+        @self.safe_callback
+        def _cust_api_topup(call):
+            uid = call.from_user.id
+            bot.answer_callback_query(call.id)
+            client = self.exported_api.get_client_by_telegram_user(uid)
+            if not client:
+                bot.send_message(call.message.chat.id, "⚠️ أنشئ حساب API أولاً قبل طلب شحن الرصيد.")
+                return
+            self.customer_api_states[uid] = {"action": "cust_api_topup_amount"}
+            bot.send_message(
+                call.message.chat.id,
+                "💳 <b>شحن رصيد حساب API</b>\n\n"
+                "أرسل <b>المبلغ المطلوب شحنه</b> بالأرقام (مثال: <code>500</code>)، أو /cancel للإلغاء:",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_orders")
+        @self.safe_callback
+        def _cust_api_orders(call):
+            uid = call.from_user.id
+            bot.answer_callback_query(call.id)
+            client = self.exported_api.get_client_by_telegram_user(uid)
+            if not client:
+                bot.send_message(call.message.chat.id, "⚠️ لا يوجد لديك حساب API مسجل.")
+                return
+            orders = self.exported_api.get_client_orders(int(client["id"]), limit=12)
+            lines = ["📜 <b>آخر طلبات API الخاصة بك:</b>", "━━━━━━━━━━━━━━━━━━━"]
+            if not orders:
+                lines.append("لا توجد طلبات مسجلة بعد.")
+            for o in orders:
+                st = ORDER_STATUS_AR.get(o["order_status"], o["order_status"])
+                lines.append(f"• <code>#{o['order_ref']}</code> | {self._esc(o['local_product_key'])}/{self._esc(o['local_package_id'])} | {o['selling_price']} {self._esc(o['currency'])} | {st}")
+            bot.send_message(call.message.chat.id, "\n".join(lines))
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_txs")
+        @self.safe_callback
+        def _cust_api_txs(call):
+            uid = call.from_user.id
+            bot.answer_callback_query(call.id)
+            client = self.exported_api.get_client_by_telegram_user(uid)
+            if not client:
+                bot.send_message(call.message.chat.id, "⚠️ لا يوجد لديك حساب API مسجل.")
+                return
+            txs = self.exported_api.get_client_transactions(int(client["id"]), limit=15)
+            lines = ["🧾 <b>سجل معاملات رصيد API:</b>", "━━━━━━━━━━━━━━━━━━━"]
+            if not txs:
+                lines.append("لا توجد معاملات مسجلة بعد.")
+            for t in txs:
+                sign = f"+{t['amount']}" if float(t["amount"]) >= 0 else f"{t['amount']}"
+                lines.append(f"• [{t['created_at'][:16]}] <b>{sign}</b> | {self._esc(t['description'])} (الرصيد: {t['balance_after']})")
+            bot.send_message(call.message.chat.id, "\n".join(lines))
+
+        @bot.callback_query_handler(func=lambda c: c.data == "cust_api_docs")
+        @self.safe_callback
+        def _cust_api_docs(call):
+            bot.answer_callback_query(call.id)
+            bot.send_message(
+                call.message.chat.id,
+                "📖 <b>شرح طريقة الربط عبر Export API (/api/v1)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━\n"
+                "1️⃣ أرسل مفتاحك في الترويسة:\n"
+                "<code>Authorization: Bearer YOUR_API_KEY</code>\n\n"
+                "2️⃣ نقاط النهاية المتاحة:\n"
+                "• <code>GET /api/v1/products</code> — عرض المنتجات المصرح بها\n"
+                "• <code>GET /api/v1/products/{product_id}</code> — تفاصيل منتج\n"
+                "• <code>GET /api/v1/balance</code> — رصيد حسابك\n"
+                "• <code>POST /api/v1/orders</code> — تنفيذ طلب (مع ترويسة <code>Idempotency-Key</code>)\n"
+                "• <code>GET /api/v1/orders/{order_id}</code> — حالة وبيانات تسليم الطلب\n\n"
+                "3️⃣ مثال جسم طلب الشراء (JSON):\n"
+                "<code>{\"product_id\":\"canva\",\"package_id\":\"canva_1y\",\"quantity\":1,\"customer_email\":\"user@example.com\"}</code>\n\n"
+                "💡 يعمل الـ API مع أي بوت تيليجرام أو موقع ويب أو تطبيق برمجي بخصم ذري آمن من رصيدك.",
+            )
+
+        # ---- Admin Central Supplier Wallet Callbacks ----
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_cw_menu")
+        @self.safe_callback
+        def _adm_cw_menu(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            self.show_central_wallet_menu(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_cw_tog_auto")
+        @self.safe_callback
+        def _adm_cw_tog_auto(call):
+            if self._deny_non_admin(call):
+                return
+            w = self.central_wallet.get_wallet()
+            self.central_wallet.update_settings({"auto_funding_enabled": 0 if w["auto_funding_enabled"] else 1}, actor_id=call.from_user.id)
+            bot.answer_callback_query(call.id, "تم تحديث وضع التمويل التلقائي.")
+            self.show_central_wallet_menu(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_cw_adj")
+        @self.safe_callback
+        def _adm_cw_adj(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            self.admin_states[call.from_user.id] = {"action": "ext_cw_adj"}
+            bot.send_message(
+                call.message.chat.id,
+                "💰 <b>تعديل رصيد المحفظة المركزية</b>\n\n"
+                "أرسل: <code>المبلغ | النوع(accounting/actual/both) | الوصف</code>\n"
+                "مثال إيداع فعلي ومحاسبي: <code>5000 | both | إيداع رأس مال الموردين</code>\n"
+                "أو بالسالب للخصم، أو /cancel للإلغاء:",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_cw_limits")
+        @self.safe_callback
+        def _adm_cw_limits(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            self.admin_states[call.from_user.id] = {"action": "ext_cw_limits"}
+            bot.send_message(
+                call.message.chat.id,
+                "⚙️ <b>ضبط حدود الإنفاق والربح للمحفظة المركزية</b>\n\n"
+                "أرسل: <code>الحد_اليومي_للإنفاق | أقصى_شحن_تلقائي | أقل_هامش_ربح</code>\n"
+                "مثال: <code>10000 | 2000 | 30</code> (0 = غير مقيد) أو /cancel:",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_cw_sups")
+        @self.safe_callback
+        def _adm_cw_sups(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            self.show_central_wallet_suppliers(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_cw_sup_"))
+        @self.safe_callback
+        def _adm_cw_sup_cfg(call):
+            if self._deny_non_admin(call):
+                return
+            sid = int(call.data.replace("ext_adm_cw_sup_", ""))
+            bot.answer_callback_query(call.id)
+            self.admin_states[call.from_user.id] = {"action": "ext_cw_sup_cfg", "supplier_id": sid}
+            bot.send_message(
+                call.message.chat.id,
+                f"⚙️ <b>ضبط سياسة تمويل المورد #{sid}</b>\n\n"
+                "أرسل: <code>الطريقة(prepaid_balance/auto_per_order/auto_topup/manual) | السماح_بالتلقائي(0/1) | أقصى_شحن_تلقائي | الحد_اليومي</code>\n"
+                "مثال: <code>prepaid_balance | 0 | 1000 | 5000</code>",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_cw_txs_"))
+        @self.safe_callback
+        def _adm_cw_txs(call):
+            if self._deny_non_admin(call):
+                return
+            page = int(call.data.replace("ext_adm_cw_txs_", ""))
+            bot.answer_callback_query(call.id)
+            txs = self.central_wallet.get_transactions(limit=10, offset=page * 10)
+            lines = ["🧾 <b>سجل معاملات المحفظة المركزية</b>", "━━━━━━━━━━━━━━━━━━━"]
+            if not txs:
+                lines.append("لا توجد معاملات بعد.")
+            for t in txs:
+                lines.append(
+                    f"• [{t['created_at'][:16]}] <b>{t['amount']}</b> ({t['balance_bucket']}) "
+                    f"| {self._esc(t['description'])} | فعلي:{t['actual_after']}"
+                )
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            nav = []
+            if page > 0:
+                nav.append(types.InlineKeyboardButton("⬅️ السابق", callback_data=f"ext_adm_cw_txs_{page - 1}"))
+            if len(txs) == 10:
+                nav.append(types.InlineKeyboardButton("➡️ التالي", callback_data=f"ext_adm_cw_txs_{page + 1}"))
+            if nav:
+                markup.row(*nav)
+            markup.add(types.InlineKeyboardButton("🔙 رجوع للمحفظة المركزية", callback_data="ext_adm_cw_menu"))
+            self.safe_edit(call, "\n".join(lines), reply_markup=markup)
+
+        # ---- Admin API Controls & Topup / Registration Approvals ----
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_api_ctrl")
+        @self.safe_callback
+        def _adm_api_ctrl(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            self.show_admin_api_controls(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_ctrl_tog_self")
+        @self.safe_callback
+        def _adm_ctrl_tog_self(call):
+            if self._deny_non_admin(call):
+                return
+            ctrl = self.exported_api.get_api_controls()
+            self.exported_api.update_api_controls(self_service_api_enabled=not ctrl["self_service_api_enabled"], actor_id=call.from_user.id)
+            bot.answer_callback_query(call.id, "تم التحديث.")
+            self.show_admin_api_controls(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_ctrl_tog_mode")
+        @self.safe_callback
+        def _adm_ctrl_tog_mode(call):
+            if self._deny_non_admin(call):
+                return
+            ctrl = self.exported_api.get_api_controls()
+            new_mode = "manual" if ctrl["self_service_api_approval_mode"] == "auto" else "auto"
+            self.exported_api.update_api_controls(approval_mode=new_mode, actor_id=call.from_user.id)
+            bot.answer_callback_query(call.id, "تم تبديل وضع الموافقة.")
+            self.show_admin_api_controls(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_ctrl_pend_cli")
+        @self.safe_callback
+        def _adm_ctrl_pend_cli(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            pending = self.exported_api.list_pending_clients()
+            lines = ["⏳ <b>طلبات التسجيل الذاتي المعلقة:</b>"]
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            if not pending:
+                lines.append("لا توجد طلبات معلقة.")
+            for p in pending[:10]:
+                lines.append(f"• #{p['id']} {self._esc(p['client_name'])} (TG: <code>{p.get('telegram_user_id')}</code>)")
+                markup.add(
+                    types.InlineKeyboardButton(f"✅ موافقة #{p['id']}", callback_data=f"ext_adm_ctrl_appcli_{p['id']}"),
+                    types.InlineKeyboardButton(f"⛔ رفض/تعليق #{p['id']}", callback_data=f"ext_adm_ctrl_suspcli_{p['id']}"),
+                )
+            markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_adm_api_ctrl"))
+            self.safe_edit(call, "\n".join(lines), reply_markup=markup)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ctrl_appcli_"))
+        @self.safe_callback
+        def _adm_ctrl_appcli(call):
+            if self._deny_non_admin(call):
+                return
+            cid = int(call.data.replace("ext_adm_ctrl_appcli_", ""))
+            self.exported_api.approve_client(cid, actor_id=call.from_user.id)
+            bot.answer_callback_query(call.id, "تمت الموافقة وإرسال المفتاح للعميل.")
+            _adm_ctrl_pend_cli(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ctrl_suspcli_"))
+        @self.safe_callback
+        def _adm_ctrl_suspcli(call):
+            if self._deny_non_admin(call):
+                return
+            cid = int(call.data.replace("ext_adm_ctrl_suspcli_", ""))
+            self.exported_api.suspend_client(cid, actor_id=call.from_user.id)
+            bot.answer_callback_query(call.id, "تم رفض/تعليق الحساب.")
+            _adm_ctrl_pend_cli(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_ctrl_pend_top")
+        @self.safe_callback
+        def _adm_ctrl_pend_top(call):
+            if self._deny_non_admin(call):
+                return
+            bot.answer_callback_query(call.id)
+            pending = self.exported_api.list_pending_topups()
+            lines = ["💳 <b>طلبات شحن رصيد API المعلقة:</b>"]
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            if not pending:
+                lines.append("لا توجد طلبات شحن معلقة.")
+            for p in pending[:10]:
+                lines.append(f"• <code>{p['request_ref']}</code> | {self._esc(p['client_name'])} | {p['amount']} {p['currency']}")
+                markup.add(
+                    types.InlineKeyboardButton(f"✅ اعتماد {p['request_ref']}", callback_data=f"ext_adm_top_app_{p['id']}"),
+                    types.InlineKeyboardButton(f"❌ رفض {p['request_ref']}", callback_data=f"ext_adm_top_rej_{p['id']}"),
+                )
+            markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_adm_api_ctrl"))
+            self.safe_edit(call, "\n".join(lines), reply_markup=markup)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_top_app_"))
+        @self.safe_callback
+        def _adm_top_app(call):
+            if self._deny_non_admin(call):
+                return
+            tid = int(call.data.replace("ext_adm_top_app_", ""))
+            ok, msg_txt, _ = self.exported_api.approve_topup_request(tid, call.from_user.id)
+            bot.answer_callback_query(call.id, msg_txt[:180], show_alert=True)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_top_rej_"))
+        @self.safe_callback
+        def _adm_top_rej(call):
+            if self._deny_non_admin(call):
+                return
+            tid = int(call.data.replace("ext_adm_top_rej_", ""))
+            ok, msg_txt = self.exported_api.reject_topup_request(tid, call.from_user.id)
+            bot.answer_callback_query(call.id, msg_txt[:180], show_alert=True)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_cli_lim_"))
+        @self.safe_callback
+        def _adm_cli_lim(call):
+            if self._deny_non_admin(call):
+                return
+            cid = int(call.data.replace("ext_adm_cli_lim_", ""))
+            bot.answer_callback_query(call.id)
+            self.admin_states[call.from_user.id] = {"action": "ext_cli_limits", "client_id": cid}
+            bot.send_message(
+                call.message.chat.id,
+                f"⚙️ <b>ضبط حدود وخصم عميل API #{cid}</b>\n\n"
+                "أرسل: <code>أدنى_رصيد_مطلوب | حد_الطلبات_اليومي | نسبة_الخصم_% | حد_الدقيقة</code>\n"
+                "مثال: <code>50 | 100 | 10 | 60</code> (0 = غير مقيد) أو /cancel:",
+            )
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_cli_susp_"))
+        @self.safe_callback
+        def _adm_cli_susp(call):
+            if self._deny_non_admin(call):
+                return
+            cid = int(call.data.replace("ext_adm_cli_susp_", ""))
+            c = self.exported_api.get_client(cid)
+            if c:
+                if c.get("approval_status") == "suspended":
+                    self.exported_api.unsuspend_client(cid, actor_id=call.from_user.id)
+                    bot.answer_callback_query(call.id, "تم إلغاء تعليق العميل.")
+                else:
+                    self.exported_api.suspend_client(cid, actor_id=call.from_user.id)
+                    bot.answer_callback_query(call.id, "تم تعليق العميل.")
+            self.show_client_detail(call, cid)
+
     # ------------------------------------------------------------------
     # Admin Multi-Step Text Input Handler (delegated from main.py)
     # ------------------------------------------------------------------
@@ -1830,4 +2421,168 @@ class ExtensionTelegramUI:
             self.bot.reply_to(message, f"{'✅' if ok else '❌'} {msg_txt}")
             return True
 
+        if action == "ext_cw_adj":
+            self.admin_states.pop(admin_id, None)
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) < 2:
+                self.bot.reply_to(message, "⚠️ الصيغة: <code>المبلغ | النوع(accounting/actual/both) | الوصف</code>")
+                return True
+            try:
+                amt = float(parts[0])
+                bucket = parts[1].lower()
+                desc = parts[2] if len(parts) >= 3 else "تعديل إداري للمحفظة المركزية"
+                ok, w, msg_txt = self.central_wallet.adjust_balance(
+                    amount=amt, bucket=bucket, trans_type="admin_adjustment", description=desc, actor_id=admin_id
+                )
+                self.bot.reply_to(
+                    message,
+                    f"{'✅' if ok else '❌'} {msg_txt}\n📒 المحاسبي: {w['accounting_balance']} | 💵 الفعلي: {w['actual_available_funds']}",
+                )
+            except ValueError:
+                self.bot.reply_to(message, "⚠️ المبلغ يجب أن يكون رقماً.")
+            return True
+
+        if action == "ext_cw_limits":
+            self.admin_states.pop(admin_id, None)
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) < 3:
+                self.bot.reply_to(message, "⚠️ الصيغة: <code>الحد_اليومي | أقصى_شحن_تلقائي | أقل_هامش_ربح</code>")
+                return True
+            try:
+                w = self.central_wallet.update_settings(
+                    {
+                        "daily_spend_limit": float(parts[0]),
+                        "max_auto_topup_amount": float(parts[1]),
+                        "min_profit_margin": float(parts[2]),
+                    },
+                    actor_id=admin_id,
+                )
+                self.bot.reply_to(
+                    message,
+                    f"✅ تم تحديث حدود المحفظة المركزية:\n"
+                    f"📉 حد يومي: {w['daily_spend_limit']} | 🔝 أقصى شحن: {w['max_auto_topup_amount']} | 📊 أقل ربح: {w['min_profit_margin']}",
+                )
+            except ValueError:
+                self.bot.reply_to(message, "⚠️ القيم يجب أن تكون أرقاماً.")
+            return True
+
+        if action == "ext_cw_sup_cfg":
+            sid = state["supplier_id"]
+            self.admin_states.pop(admin_id, None)
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) < 4:
+                self.bot.reply_to(message, "⚠️ الصيغة: <code>الطريقة | السماح_بالتلقائي(0/1) | أقصى_شحن | الحد_اليومي</code>")
+                return True
+            try:
+                self.fulfillment.update_supplier(
+                    sid,
+                    {
+                        "funding_mode": parts[0],
+                        "auto_funding_allowed": parts[1] == "1",
+                        "max_auto_topup": float(parts[2]),
+                        "daily_spend_limit": float(parts[3]),
+                    },
+                    actor_id=admin_id,
+                )
+                self.bot.reply_to(message, f"✅ تم تحديث سياسة تمويل المورد #{sid} بنجاح.")
+            except ValueError:
+                self.bot.reply_to(message, "⚠️ القيم الرقمية غير صالحة.")
+            return True
+
+        if action == "ext_cli_limits":
+            cid = state["client_id"]
+            self.admin_states.pop(admin_id, None)
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) < 4:
+                self.bot.reply_to(message, "⚠️ الصيغة: <code>أدنى_رصيد | الحد_اليومي | نسبة_الخصم | حد_الدقيقة</code>")
+                return True
+            try:
+                self.exported_api.update_client_settings(
+                    cid,
+                    {
+                        "min_balance_required": float(parts[0]),
+                        "daily_order_limit": int(parts[1]),
+                        "discount_percent": float(parts[2]),
+                        "rate_limit_per_min": max(1, int(parts[3])),
+                    },
+                    actor_id=admin_id,
+                )
+                self.bot.reply_to(message, f"✅ تم تحديث حدود وخصم عميل API #{cid} بنجاح.")
+            except ValueError:
+                self.bot.reply_to(message, "⚠️ القيم الرقمية غير صالحة.")
+            return True
+
         return False
+
+    # ------------------------------------------------------------------
+    # Customer API Top-Up Text & Photo Handlers (delegated from main.py)
+    # ------------------------------------------------------------------
+    def handle_customer_text_state(self, message: Any, vodafone_cash: str = "") -> bool:
+        uid = message.from_user.id
+        st = self.customer_api_states.get(uid)
+        if not st:
+            return False
+        text = (message.text or "").strip()
+        if text.startswith("/cancel"):
+            self.customer_api_states.pop(uid, None)
+            self.bot.reply_to(message, "❌ تم إلغاء طلب شحن رصيد API.")
+            return True
+        if st.get("action") == "cust_api_topup_amount":
+            try:
+                amt = float(text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")))
+            except ValueError:
+                self.bot.reply_to(message, "⚠️ أدخل مبلغاً رقمياً صحيحاً (أو /cancel للإلغاء):")
+                return True
+            ok, msg_txt, info = self.exported_api.create_topup_request(uid, amt)
+            if not ok or not info:
+                self.customer_api_states.pop(uid, None)
+                self.bot.reply_to(message, f"❌ {self._esc(msg_txt)}")
+                return True
+            self.customer_api_states[uid] = {"action": "cust_api_topup_receipt", **info}
+            self.bot.reply_to(
+                message,
+                f"💳 <b>طلب شحن API رقم: <code>#{info['request_ref']}</code></b>\n"
+                f"💰 المبلغ: <b>{info['amount']} EGP</b>\n"
+                + (f"📲 رقم التحويل: <code>{vodafone_cash}</code>\n\n" if vodafone_cash else "\n")
+                + "📸 أرسل الآن <b>صورة إيصال التحويل (Screenshot)</b> هنا للمراجعة اليدوية من الإدارة:",
+            )
+            return True
+        if st.get("action") == "cust_api_topup_receipt":
+            self.bot.reply_to(message, "📸 يرجى إرسال <b>صورة الإيصال (Photo)</b> أو /cancel للإلغاء.")
+            return True
+        return False
+
+    def handle_customer_photo_state(self, message: Any, admin_ids: List[int]) -> bool:
+        uid = message.from_user.id
+        st = self.customer_api_states.get(uid)
+        if not st or st.get("action") != "cust_api_topup_receipt":
+            return False
+        self.customer_api_states.pop(uid, None)
+        photo_id = message.photo[-1].file_id
+        topup_id = int(st["topup_id"])
+        req_row = self.exported_api.submit_topup_receipt(topup_id, photo_id)
+        if not req_row:
+            self.bot.reply_to(message, "⚠️ تعذر حفظ الإيصال.")
+            return True
+        self.bot.reply_to(
+            message,
+            f"✅ <b>تم استلام إيصال شحن رصيد API رقم <code>#{req_row['request_ref']}</code>!</b>\n"
+            "⏳ تم إرسال الطلب للمراجعة اليدوية من الإدارة وسيضاف الرصيد فور الاعتماد.",
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            types.InlineKeyboardButton("✅ اعتماد الشحن", callback_data=f"ext_adm_top_app_{topup_id}"),
+            types.InlineKeyboardButton("❌ رفض الشحن", callback_data=f"ext_adm_top_rej_{topup_id}"),
+        )
+        caption = (
+            f"💳 <b>طلب شحن رصيد API جديد!</b>\n"
+            f"🔖 المرجع: <code>#{req_row['request_ref']}</code>\n"
+            f"👤 المستخدم: <code>{uid}</code>\n"
+            f"💰 المبلغ: <b>{req_row['amount']} {req_row['currency']}</b>"
+        )
+        for aid in admin_ids:
+            try:
+                self.bot.send_photo(aid, photo_id, caption=caption, reply_markup=markup, parse_mode="HTML")
+            except Exception:
+                pass
+        return True

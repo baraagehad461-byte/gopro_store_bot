@@ -179,10 +179,10 @@ All errors follow:
 | :--- | :--- | :--- |
 | 400 | `INVALID_JSON` / `MISSING_PRODUCT_FIELDS` / `INVALID_QUANTITY` / `EMAIL_REQUIRED` / `MISSING_IDEMPOTENCY_KEY` | Request validation failure |
 | 401 | `MISSING_API_KEY` / `INVALID_API_KEY` | Missing or invalid credential |
-| 402 | `INSUFFICIENT_BALANCE` / `CREDIT_LIMIT_EXCEEDED` | Insufficient funds or credit |
-| 403 | `HTTPS_REQUIRED` / `CREDENTIAL_REVOKED` / `OPERATION_FORBIDDEN` / `PRODUCT_NOT_AUTHORIZED` | Authorization or transport security failure |
+| 402 | `INSUFFICIENT_BALANCE` / `MIN_BALANCE_NOT_MET` / `CREDIT_LIMIT_EXCEEDED` | Insufficient funds, below min balance, or credit limit exceeded |
+| 403 | `HTTPS_REQUIRED` / `CREDENTIAL_REVOKED` / `ACCOUNT_PENDING_APPROVAL` / `ACCOUNT_SUSPENDED` / `OPERATION_FORBIDDEN` / `PRODUCT_NOT_AUTHORIZED` | Authorization, account status, or transport security failure |
 | 404 | `PRODUCT_NOT_FOUND` / `VARIANT_NOT_FOUND` / `ORDER_NOT_FOUND` | Resource missing or outside client scope |
-| 429 | `RATE_LIMITED` | Per-minute rate limit exceeded |
+| 429 | `RATE_LIMITED` / `DAILY_LIMIT_EXCEEDED` | Per-minute rate limit or daily order limit exceeded |
 
 ---
 
@@ -235,3 +235,15 @@ order = requests.post(
     timeout=20,
 ).json()
 ```
+
+---
+
+## 11. Self-Service Customer API Management (Telegram Bot)
+
+Customers can manage their API access directly from the Telegram bot via **🔑 إدارة API**:
+
+- **إنشاء مفتاح API:** Generates a unique key (`gp_live_...`) shown once in private chat (requires auto-approval or admin approval depending on store policy).
+- **تغيير مفتاح API:** Immediately revokes the previous key hash and issues a new key while preserving balance, order history, and product permissions.
+- **إلغاء مفتاح API:** Immediately disables the key without deleting balance or orders.
+- **المنتجات المتاحة للربط / رصيد حسابي / طلبات API / سجل المعاملات:** Live catalog IDs, personalized prices/discounts, balance, orders, and ledger history.
+- **شحن الرصيد:** Submits a top-up receipt for manual administrator confirmation before crediting API balance.

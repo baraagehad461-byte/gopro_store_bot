@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import secrets
@@ -35,13 +36,381 @@ class ExportedAPIService:
         fulfillment: FulfillmentEngine,
         get_store_data_fn: Callable[[], Dict[str, Any]],
         parse_price_fn: Optional[Callable[[str], Any]] = None,
+        send_message_fn: Optional[Callable[..., Any]] = None,
+        get_admin_ids_fn: Optional[Callable[[], List[int]]] = None,
     ) -> None:
         self.storage = storage
         self.fulfillment = fulfillment
         self.get_store_data_fn = get_store_data_fn
         self.parse_price_fn = parse_price_fn
+        self.send_message_fn = send_message_fn
+        self.get_admin_ids_fn = get_admin_ids_fn or (lambda: [])
         self._rate_lock = threading.Lock()
         self._rate_windows: Dict[int, Deque[float]] = defaultdict(deque)
+
+    def _notify_admins(self, text: str, reply_markup: Any = None) -> None:
+        if not self.send_message_fn:
+            return
+        for admin_id in self.get_admin_ids_fn():
+            try:
+                self.send_message_fn(admin_id, text, reply_markup=reply_markup)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Global Admin API Controls & Self-Service Customer API
+    # ------------------------------------------------------------------
+    def get_api_controls(self) -> Dict[str, Any]:
+        return {
+            "self_service_api_enabled": self.storage.get_meta("self_service_api_enabled", "1") == "1",
+            "self_service_api_approval_mode": self.storage.get_meta("self_service_api_approval_mode", "auto"),
+        }
+
+    def update_api_controls(
+        self,
+        *,
+        self_service_api_enabled: Optional[bool] = None,
+        approval_mode: Optional[str] = None,
+        actor_id: Any = "admin",
+    ) -> Dict[str, Any]:
+        if self_service_api_enabled is not None:
+            self.storage.set_meta("self_service_api_enabled", "1" if self_service_api_enabled else "0")
+        if approval_mode in ("auto", "manual"):
+            self.storage.set_meta("self_service_api_approval_mode", approval_mode)
+        controls = self.get_api_controls()
+        self.storage.add_audit_log("admin", actor_id, "api_controls_updated", "ext_meta", "api_controls", details=controls)
+        return controls
+
+    def get_client_by_telegram_user(self, telegram_user_id: int) -> Optional[Dict[str, Any]]:
+        with self.storage.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM api_clients WHERE telegram_user_id = ?",
+                (int(telegram_user_id),),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d.pop("api_key_hash", None)
+        d.pop("encrypted_webhook_secret", None)
+        return d
+
+    def register_self_service_client(
+        self,
+        telegram_user_id: int,
+        display_name: str,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Self-service customer API registration / initial key issuance."""
+        controls = self.get_api_controls()
+        if not controls["self_service_api_enabled"]:
+            return False, "⚠️ التسجيل الذاتي في الـ API معطل حالياً من الإدارة.", None
+
+        existing = self.get_client_by_telegram_user(telegram_user_id)
+        if existing:
+            if existing.get("approval_status") == "pending":
+                return False, "⏳ طلب تفعيل حساب الـ API الخاص بك قيد مراجعة الإدارة حالياً.", existing
+            if existing.get("approval_status") == "suspended":
+                return False, "⛔ حساب الـ API الخاص بك موقوف من الإدارة. تواصل مع الدعم الفني.", existing
+            if existing.get("enabled") and not existing.get("revoked_at"):
+                return False, "لديك مفتاح API نشط بالفعل. استخدم 'تغيير مفتاح API' لإصدار مفتاح جديد وإلغاء القديم.", existing
+            # Regenerate key for previously revoked approved self-service client without touching balance/orders
+            rot = self.customer_rotate_key(telegram_user_id)
+            if rot[0]:
+                return True, "✅ تم إعادة تفعيل حساب الـ API وإصدار مفتاح جديد بنجاح.", rot[2]
+            return False, rot[1], existing
+
+        approval_mode = controls["self_service_api_approval_mode"]
+        is_auto = approval_mode == "auto"
+        raw_key, key_prefix, key_hash = generate_api_key()
+        ops = ["list_products", "get_product", "get_balance", "create_order", "get_order"]
+        now = utc_now_iso()
+        approval_status = "approved" if is_auto else "pending"
+        enabled_val = 1 if is_auto else 0
+
+        with self.storage.immediate_transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO api_clients (
+                    client_name, telegram_user_id, key_prefix, api_key_hash,
+                    payment_policy, balance, currency, credit_limit, rate_limit_per_min,
+                    allowed_operations_json, allow_all_products, approval_status,
+                    enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'prepaid', 0.0, 'EGP', 0.0, 60, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    display_name.strip() or f"User-{telegram_user_id}",
+                    int(telegram_user_id),
+                    key_prefix,
+                    key_hash,
+                    json.dumps(ops, ensure_ascii=False),
+                    approval_status,
+                    enabled_val,
+                    now,
+                    now,
+                ),
+            )
+            client_id = int(cur.lastrowid)
+
+        self.storage.add_audit_log(
+            "customer", telegram_user_id, "self_service_api_registered", "api_client", client_id,
+            details={"approval_status": approval_status, "key_prefix": key_prefix},
+        )
+        if not is_auto:
+            self._notify_admins(
+                f"🔑 <b>طلب تسجيل ذاتي جديد في الـ API بانتظار الموافقة:</b>\n"
+                f"👤 المستخدم: {display_name} (<code>{telegram_user_id}</code>)\n"
+                f"🆔 رقم عميل الـ API: <code>#{client_id}</code>\n"
+                "افتح <b>إدارة الموردين والـ API ← إعدادات API العملاء</b> للموافقة أو الرفض."
+            )
+            return True, "⏳ تم تسجيل طلبك بنجاح وهو بانتظار موافقة الإدارة لتفعيل مفتاح الـ API.", {
+                "client_id": client_id,
+                "approval_status": "pending",
+                "api_key": None,
+            }
+
+        return True, "✅ تم إنشاء مفتاح الـ API الخاص بك بنجاح!", {
+            "client_id": client_id,
+            "approval_status": "approved",
+            "api_key": raw_key,
+            "key_prefix": key_prefix,
+        }
+
+    def customer_rotate_key(self, telegram_user_id: int) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        client = self.get_client_by_telegram_user(telegram_user_id)
+        if not client:
+            return False, "لا يوجد لديك حساب API مسجل بعد.", None
+        if client.get("approval_status") == "pending":
+            return False, "حسابك لا يزال بانتظار موافقة الإدارة.", None
+        if client.get("approval_status") == "suspended":
+            return False, "حساب الـ API موقوف من الإدارة ولا يمكن تغيير المفتاح.", None
+        raw_key, key_prefix, key_hash = generate_api_key()
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            conn.execute(
+                """
+                UPDATE api_clients
+                SET key_prefix = ?, api_key_hash = ?, revoked_at = '', enabled = 1, updated_at = ?
+                WHERE id = ? AND telegram_user_id = ?
+                """,
+                (key_prefix, key_hash, now, client["id"], int(telegram_user_id)),
+            )
+        self.storage.add_audit_log(
+            "customer", telegram_user_id, "self_service_key_rotated", "api_client", client["id"],
+            details={"key_prefix": key_prefix},
+        )
+        return True, "✅ تم تغيير مفتاح API وإبطال المفتاح السابق فوراً.", {
+            "client_id": client["id"],
+            "api_key": raw_key,
+            "key_prefix": key_prefix,
+        }
+
+    def customer_revoke_key(self, telegram_user_id: int) -> Tuple[bool, str]:
+        client = self.get_client_by_telegram_user(telegram_user_id)
+        if not client:
+            return False, "لا يوجد لديك حساب API مسجل."
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            conn.execute(
+                "UPDATE api_clients SET enabled = 0, revoked_at = ?, updated_at = ? WHERE id = ? AND telegram_user_id = ?",
+                (now, now, client["id"], int(telegram_user_id)),
+            )
+        self.storage.add_audit_log("customer", telegram_user_id, "self_service_key_revoked", "api_client", client["id"])
+        return True, "✅ تم إلغاء مفتاح الـ API الخاص بك وإيقاف صلاحيته فوراً مع الحفاظ على رصيدك وسجل طلباتك."
+
+    def approve_client(self, client_id: int, actor_id: Any = "admin") -> Optional[Dict[str, Any]]:
+        client = self.get_client(client_id)
+        if not client:
+            return None
+        raw_key, key_prefix, key_hash = generate_api_key()
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            conn.execute(
+                """
+                UPDATE api_clients
+                SET approval_status = 'approved', enabled = 1, revoked_at = '',
+                    key_prefix = ?, api_key_hash = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (key_prefix, key_hash, now, client_id),
+            )
+        self.storage.add_audit_log("admin", actor_id, "api_client_approved", "api_client", client_id)
+        if client.get("telegram_user_id") and self.send_message_fn:
+            try:
+                self.send_message_fn(
+                    int(client["telegram_user_id"]),
+                    "🎉 <b>تمت الموافقة على تفعيل حساب الـ API الخاص بك!</b>\n\n"
+                    f"🔑 <b>مفتاح الـ API الخاص بك (يظهر مرة واحدة فقط الآن):</b>\n<code>{raw_key}</code>\n\n"
+                    "⚠️ احفظ المفتاح في مكان آمن.",
+                )
+            except Exception:
+                pass
+        return {"client_id": client_id, "api_key": raw_key, "key_prefix": key_prefix}
+
+    def suspend_client(self, client_id: int, actor_id: Any = "admin") -> bool:
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            cur = conn.execute(
+                "UPDATE api_clients SET approval_status = 'suspended', enabled = 0, updated_at = ? WHERE id = ?",
+                (now, client_id),
+            )
+        if cur.rowcount:
+            self.storage.add_audit_log("admin", actor_id, "api_client_suspended", "api_client", client_id)
+            return True
+        return False
+
+    def unsuspend_client(self, client_id: int, actor_id: Any = "admin") -> bool:
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            cur = conn.execute(
+                "UPDATE api_clients SET approval_status = 'approved', enabled = 1, revoked_at = '', updated_at = ? WHERE id = ?",
+                (now, client_id),
+            )
+        if cur.rowcount:
+            self.storage.add_audit_log("admin", actor_id, "api_client_unsuspended", "api_client", client_id)
+            return True
+        return False
+
+    def list_pending_clients(self) -> List[Dict[str, Any]]:
+        with self.storage.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM api_clients WHERE approval_status = 'pending' ORDER BY id DESC"
+            ).fetchall()
+        res = []
+        for r in rows:
+            d = dict(r)
+            d.pop("api_key_hash", None)
+            d.pop("encrypted_webhook_secret", None)
+            res.append(d)
+        return res
+
+    def get_client_transactions(self, client_id: int, limit: int = 15) -> List[Dict[str, Any]]:
+        with self.storage.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM api_client_transactions WHERE client_id = ? ORDER BY id DESC LIMIT ?",
+                (client_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Manual Customer API Balance Top-Up Workflow
+    # ------------------------------------------------------------------
+    def create_topup_request(self, telegram_user_id: int, amount: float) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        if amount <= 0:
+            return False, "مبلغ الشحن يجب أن يكون أكبر من صفر.", None
+        client = self.get_client_by_telegram_user(telegram_user_id)
+        if not client:
+            return False, "أنشئ حساب API أولاً قبل طلب شحن الرصيد.", None
+        ref = f"TOP-{secrets.token_hex(4).upper()}"
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO api_topup_requests (
+                    request_ref, client_id, telegram_user_id, amount, currency,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?)
+                """,
+                (ref, client["id"], int(telegram_user_id), round(float(amount), 2), client.get("currency", "EGP"), now, now),
+            )
+            tid = int(cur.lastrowid)
+        return True, "تم إنشاء طلب الشحن.", {"topup_id": tid, "request_ref": ref, "amount": round(float(amount), 2)}
+
+    def submit_topup_receipt(self, topup_id: int, receipt_file_id: str, sender_phone: str = "") -> Optional[Dict[str, Any]]:
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            conn.execute(
+                """
+                UPDATE api_topup_requests
+                SET receipt_file_id = ?, sender_phone = ?, status = 'awaiting_admin', updated_at = ?
+                WHERE id = ? AND status = 'awaiting_receipt'
+                """,
+                (receipt_file_id, sender_phone, now, topup_id),
+            )
+            row = conn.execute("SELECT * FROM api_topup_requests WHERE id = ?", (topup_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_pending_topups(self) -> List[Dict[str, Any]]:
+        with self.storage.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.*, c.client_name
+                FROM api_topup_requests r
+                JOIN api_clients c ON c.id = r.client_id
+                WHERE r.status = 'awaiting_admin'
+                ORDER BY r.id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def approve_topup_request(self, topup_id: int, admin_id: Any) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        now = utc_now_iso()
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT * FROM api_topup_requests WHERE id = ?", (topup_id,)).fetchone()
+            if not row:
+                return False, "طلب الشحن غير موجود.", None
+            if row["status"] != "awaiting_admin":
+                return False, "تم التعامل مع طلب الشحن هذا مسبقاً.", dict(row)
+            cli = conn.execute("SELECT balance FROM api_clients WHERE id = ?", (row["client_id"],)).fetchone()
+            if not cli:
+                return False, "عميل الـ API غير موجود.", None
+            new_bal = round(float(cli["balance"]) + float(row["amount"]), 2)
+            conn.execute("UPDATE api_clients SET balance = ?, updated_at = ? WHERE id = ?", (new_bal, now, row["client_id"]))
+            conn.execute(
+                """
+                INSERT INTO api_client_transactions (
+                    client_id, order_ref, trans_type, amount, balance_after, idempotency_key, description, created_at
+                ) VALUES (?, ?, 'topup_approved', ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["client_id"],
+                    row["request_ref"],
+                    float(row["amount"]),
+                    new_bal,
+                    f"topup-{row['request_ref']}",
+                    f"شحن رصيد API معتمد #{row['request_ref']}",
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE api_topup_requests SET status = 'approved', admin_id = ?, updated_at = ? WHERE id = ?",
+                (int(admin_id) if str(admin_id).isdigit() else None, now, topup_id),
+            )
+            updated = dict(conn.execute("SELECT * FROM api_topup_requests WHERE id = ?", (topup_id,)).fetchone())
+        self.storage.add_audit_log("admin", admin_id, "api_topup_approved", "api_topup", topup_id, details={"amount": updated["amount"]})
+        if self.send_message_fn:
+            try:
+                self.send_message_fn(
+                    int(updated["telegram_user_id"]),
+                    f"✅ <b>تم اعتماد طلب شحن رصيد API رقم <code>#{updated['request_ref']}</code>!</b>\n"
+                    f"💰 المبلغ المضاف: <b>{updated['amount']} {updated['currency']}</b>\n"
+                    f"💵 رصيدك الحالي: <b>{new_bal} {updated['currency']}</b>",
+                )
+            except Exception:
+                pass
+        return True, f"تم اعتماد الشحن وإضافة {updated['amount']} بنجاح.", updated
+
+    def reject_topup_request(self, topup_id: int, admin_id: Any, reason: str = "") -> Tuple[bool, str]:
+        now = utc_now_iso()
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT * FROM api_topup_requests WHERE id = ?", (topup_id,)).fetchone()
+            if not row:
+                return False, "طلب الشحن غير موجود."
+            if row["status"] != "awaiting_admin":
+                return False, "تم التعامل مع طلب الشحن هذا مسبقاً."
+            conn.execute(
+                "UPDATE api_topup_requests SET status = 'rejected', admin_id = ?, admin_notes = ?, updated_at = ? WHERE id = ?",
+                (int(admin_id) if str(admin_id).isdigit() else None, reason[:250], now, topup_id),
+            )
+        self.storage.add_audit_log("admin", admin_id, "api_topup_rejected", "api_topup", topup_id, details={"reason": reason})
+        if self.send_message_fn:
+            try:
+                self.send_message_fn(
+                    int(row["telegram_user_id"]),
+                    f"❌ <b>تم رفض طلب شحن رصيد API رقم <code>#{row['request_ref']}</code>.</b>\n"
+                    + (f"📝 السبب: {reason}" if reason else "يرجى مراجعة بيانات الإيصال أو التواصل مع الدعم."),
+                )
+            except Exception:
+                pass
+        return True, "تم رفض طلب الشحن وإشعار العميل."
 
     def _parse_amount(self, val: Any) -> float:
         if isinstance(val, (int, float)):
@@ -169,11 +538,28 @@ class ExportedAPIService:
         return False
 
     def update_client_settings(self, client_id: int, fields: Dict[str, Any], actor_id: Any = "system") -> bool:
-        allowed = {"payment_policy", "credit_limit", "rate_limit_per_min", "allow_all_products", "client_name"}
+        allowed = {
+            "payment_policy",
+            "credit_limit",
+            "rate_limit_per_min",
+            "allow_all_products",
+            "client_name",
+            "min_balance_required",
+            "discount_percent",
+            "daily_order_limit",
+            "approval_status",
+        }
         updates: Dict[str, Any] = {}
         for k, v in fields.items():
             if k in allowed:
-                updates[k] = v
+                if k == "discount_percent":
+                    updates[k] = max(0.0, min(95.0, float(v)))
+                elif k in ("min_balance_required", "credit_limit"):
+                    updates[k] = max(0.0, float(v))
+                elif k in ("daily_order_limit", "rate_limit_per_min"):
+                    updates[k] = max(0, int(v))
+                else:
+                    updates[k] = v
         if "allowed_operations" in fields:
             updates["allowed_operations_json"] = json.dumps(fields["allowed_operations"], ensure_ascii=False)
         if "webhook_url" in fields:
@@ -316,16 +702,23 @@ class ExportedAPIService:
         if not row or not verify_api_key(raw_key, row["api_key_hash"]):
             self.storage.log_auth_failure(raw_key[:10], remote_addr, endpoint, "invalid_api_key")
             return None, ("INVALID_API_KEY", "Invalid API credentials.", 401)
+        row_dict = dict(row)
 
-        if not row["enabled"] or row["revoked_at"]:
-            self.storage.log_auth_failure(row["key_prefix"], remote_addr, endpoint, "revoked_or_disabled")
+        if row_dict.get("approval_status") == "pending":
+            self.storage.log_auth_failure(row_dict["key_prefix"], remote_addr, endpoint, "pending_approval")
+            return None, ("ACCOUNT_PENDING_APPROVAL", "API account is awaiting administrator approval.", 403)
+        if row_dict.get("approval_status") == "suspended":
+            self.storage.log_auth_failure(row_dict["key_prefix"], remote_addr, endpoint, "suspended")
+            return None, ("ACCOUNT_SUSPENDED", "API account is suspended.", 403)
+        if not row_dict["enabled"] or row_dict["revoked_at"]:
+            self.storage.log_auth_failure(row_dict["key_prefix"], remote_addr, endpoint, "revoked_or_disabled")
             return None, ("CREDENTIAL_REVOKED", "API credential is disabled or revoked.", 403)
 
         # Sliding-window rate limit check (60 seconds)
-        limit = max(1, int(row["rate_limit_per_min"] or 60))
+        limit = max(1, int(row_dict["rate_limit_per_min"] or 60))
         now_ts = time.monotonic()
         with self._rate_lock:
-            dq = self._rate_windows[int(row["id"])]
+            dq = self._rate_windows[int(row_dict["id"])]
             while dq and (now_ts - dq[0]) > 60.0:
                 dq.popleft()
             if len(dq) >= limit:
@@ -333,8 +726,8 @@ class ExportedAPIService:
             dq.append(now_ts)
 
         with self.storage.connection() as conn:
-            conn.execute("UPDATE api_clients SET last_used_at = ? WHERE id = ?", (utc_now_iso(), row["id"]))
-        return dict(row), None
+            conn.execute("UPDATE api_clients SET last_used_at = ? WHERE id = ?", (utc_now_iso(), row_dict["id"]))
+        return row_dict, None
 
     @staticmethod
     def operation_allowed(client: Dict[str, Any], op: str) -> bool:
@@ -369,20 +762,27 @@ class ExportedAPIService:
         exact = next((p for p in perms if p["local_product_key"] == product_key and p["local_package_id"] == package_id), None)
         wildcard_pkg = next((p for p in perms if p["local_product_key"] == product_key and p["local_package_id"] == "*"), None)
 
+        discount_pct = max(0.0, min(95.0, float(client.get("discount_percent") or 0.0)))
+
+        def _apply_discount(raw_p: float) -> float:
+            if discount_pct > 0:
+                return round(max(0.0, raw_p * (1.0 - discount_pct / 100.0)), 2)
+            return round(float(raw_p), 2)
+
         if exact is not None:
             if not exact["enabled"]:
                 return False, prod, pkg, 0.0
-            price = float(exact["custom_price"]) if exact["custom_price"] is not None else default_price
+            price = float(exact["custom_price"]) if exact["custom_price"] is not None else _apply_discount(default_price)
             return True, prod, pkg, price
 
         if wildcard_pkg is not None:
             if not wildcard_pkg["enabled"]:
                 return False, prod, pkg, 0.0
-            price = float(wildcard_pkg["custom_price"]) if wildcard_pkg["custom_price"] is not None else default_price
+            price = float(wildcard_pkg["custom_price"]) if wildcard_pkg["custom_price"] is not None else _apply_discount(default_price)
             return True, prod, pkg, price
 
         if client.get("allow_all_products"):
-            return True, prod, pkg, default_price
+            return True, prod, pkg, _apply_discount(default_price)
 
         return False, prod, pkg, 0.0
 
@@ -473,14 +873,34 @@ class ExportedAPIService:
                 return 200, self.serialize_order_for_client(dict(dup), idempotent_replay=True)
 
             fresh_client = conn.execute("SELECT * FROM api_clients WHERE id = ?", (client_id,)).fetchone()
-            if not fresh_client or not fresh_client["enabled"]:
-                return 403, {"error": {"code": "CREDENTIAL_REVOKED", "message": "API credential is disabled."}}
+            if not fresh_client or not fresh_client["enabled"] or fresh_client["approval_status"] != "approved":
+                return 403, {"error": {"code": "CREDENTIAL_REVOKED", "message": "API credential is disabled or not approved."}}
+
+            daily_limit = int(fresh_client["daily_order_limit"] or 0)
+            if daily_limit > 0:
+                today_prefix = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+                today_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM api_orders WHERE api_client_id = ? AND substr(created_at, 1, 10) = ?",
+                        (client_id, today_prefix),
+                    ).fetchone()["c"]
+                )
+                if today_count >= daily_limit:
+                    return 429, {"error": {"code": "DAILY_LIMIT_EXCEEDED", "message": f"Daily order limit ({daily_limit}) reached."}}
 
             payment_status = "awaiting_payment"
             order_status = "awaiting_payment"
 
             if policy == "prepaid":
                 bal = float(fresh_client["balance"])
+                min_req = float(fresh_client["min_balance_required"] or 0.0)
+                if min_req > 0 and bal < min_req:
+                    return 402, {
+                        "error": {
+                            "code": "MIN_BALANCE_NOT_MET",
+                            "message": f"Minimum balance requirement ({min_req}) not met.",
+                        }
+                    }
                 if bal < total_price:
                     return 402, {
                         "error": {

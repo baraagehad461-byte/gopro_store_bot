@@ -36,12 +36,14 @@ class FulfillmentEngine:
         parse_price_fn: Optional[Callable[[str], Any]] = None,
         send_message_fn: Optional[Callable[..., Any]] = None,
         get_admin_ids_fn: Optional[Callable[[], List[int]]] = None,
+        central_wallet: Any = None,
     ) -> None:
         self.storage = storage
         self.get_store_data_fn = get_store_data_fn or (lambda: {})
         self.parse_price_fn = parse_price_fn
         self.send_message_fn = send_message_fn
         self.get_admin_ids_fn = get_admin_ids_fn or (lambda: [])
+        self.central_wallet = central_wallet
 
     # ------------------------------------------------------------------
     # Admin Notification & Webhook Helpers
@@ -272,6 +274,16 @@ class FulfillmentEngine:
             updates["max_retries"] = max(0, min(5, int(fields["max_retries"])))
         if "enabled" in fields:
             updates["enabled"] = 1 if fields["enabled"] else 0
+        if "funding_mode" in fields:
+            updates["funding_mode"] = str(fields["funding_mode"]).strip().lower()
+        if "auto_funding_allowed" in fields:
+            updates["auto_funding_allowed"] = 1 if fields["auto_funding_allowed"] else 0
+        if "max_auto_topup" in fields:
+            updates["max_auto_topup"] = max(0.0, float(fields["max_auto_topup"]))
+        if "min_balance_trigger" in fields:
+            updates["min_balance_trigger"] = max(0.0, float(fields["min_balance_trigger"]))
+        if "daily_spend_limit" in fields:
+            updates["daily_spend_limit"] = max(0.0, float(fields["daily_spend_limit"]))
 
         for json_col, key in (
             ("headers_json", "headers"),
@@ -783,6 +795,10 @@ class FulfillmentEngine:
         profit = unit_selling_price - candidate_cost
         if min_profit is not None and profit < float(min_profit):
             return False, f"هامش الربح ({profit:.2f}) أقل من الحد الأدنى المطلوب ({min_profit})."
+        if self.central_wallet is not None:
+            global_min_profit = float(self.central_wallet.get_wallet().get("min_profit_margin") or 0.0)
+            if global_min_profit > 0 and profit < global_min_profit:
+                return False, f"هامش الربح ({profit:.2f}) أقل من الحد الأدنى العام للمحفظة المركزية ({global_min_profit})."
         return True, ""
 
     # ------------------------------------------------------------------
@@ -1078,15 +1094,34 @@ class FulfillmentEngine:
                     return {"ok": False, "status": "requires_admin_attention", "message": guard_reason}
                 continue
 
-            # Pre-check balance if supplier is prepaid and balance endpoint is supported
+            # Pre-check balance & optional explicitly authorized central wallet funding
+            needed = unit_cost * qty
+            funding_mode = (supplier.get("funding_mode") or "prepaid_balance").lower()
+            if funding_mode == "auto_per_order" and self.central_wallet is not None:
+                fund_ok, fund_reason = self.central_wallet.can_auto_fund(supplier, needed, action="order", require_actual_funds=False)
+                if not fund_ok:
+                    last_failure_reason = fund_reason
+                    continue
+
             if supplier.get("payment_model") == "prepaid_wallet" and adapter.get_capabilities().get("balance"):
                 try:
                     bal_res = adapter.get_balance()
                     if bal_res.get("supported") and bal_res.get("balance") is not None:
-                        needed = unit_cost * qty
-                        if float(bal_res["balance"]) < needed:
-                            last_failure_reason = f"رصيد المورد {supplier['name']} غير كافٍ ({bal_res['balance']} < {needed})."
-                            continue
+                        cur_bal = float(bal_res["balance"])
+                        if cur_bal < needed:
+                            if funding_mode == "auto_topup" and self.central_wallet is not None:
+                                topup_amt = max(needed - cur_bal, float(supplier.get("min_balance_trigger") or 0.0))
+                                top_ok, top_msg = self.central_wallet.execute_auto_topup(
+                                    supplier,
+                                    topup_amt,
+                                    idempotency_key=f"autotopup-{order['order_ref']}-sup-{supplier['id']}",
+                                )
+                                if not top_ok:
+                                    last_failure_reason = top_msg
+                                    continue
+                            else:
+                                last_failure_reason = f"رصيد المورد {supplier['name']} غير كافٍ ({cur_bal} < {needed})."
+                                continue
                 except Exception:
                     pass
 
@@ -1225,6 +1260,14 @@ class FulfillmentEngine:
                 if order["source"] == "telegram" and delivery_obj:
                     delivery_text = json.dumps(delivery_obj, ensure_ascii=False) if isinstance(delivery_obj, dict) else str(delivery_obj)
                     self._notify_customer_delivery(order, delivery_text)
+                if self.central_wallet is not None:
+                    self.central_wallet.record_supplier_spend(
+                        supplier_id=int(supplier["id"]),
+                        order_ref=order["order_ref"],
+                        cost=total_cost,
+                        funding_mode=(supplier.get("funding_mode") or "prepaid_balance").lower(),
+                        idempotency_key=f"spend-{order['order_ref']}",
+                    )
                 self.dispatch_client_webhook(order_id, "order.completed")
                 return {
                     "ok": True,
@@ -1341,6 +1384,14 @@ class FulfillmentEngine:
             if order["source"] == "telegram" and delivery_obj:
                 delivery_text = json.dumps(delivery_obj, ensure_ascii=False) if isinstance(delivery_obj, dict) else str(delivery_obj)
                 self._notify_customer_delivery(order, delivery_text)
+            if self.central_wallet is not None:
+                self.central_wallet.record_supplier_spend(
+                    supplier_id=int(supplier["id"]),
+                    order_ref=order["order_ref"],
+                    cost=total_cost,
+                    funding_mode=(supplier.get("funding_mode") or "prepaid_balance").lower(),
+                    idempotency_key=f"spend-{order['order_ref']}",
+                )
             self.dispatch_client_webhook(order_id, "order.completed")
             return {"ok": True, "status": "completed", "message": "تمت تسوية الطلب واكتمال التسليم."}
 
@@ -1392,16 +1443,34 @@ class FulfillmentEngine:
         return {"ok": True, "message": "تم تسليم الطلب يدوياً وإغلاقه بنجاح."}
 
     def admin_mark_refunded(self, order_id: int, admin_id: Any, notes: str = "", force: bool = False) -> Dict[str, Any]:
-        order = self.get_order(order_id)
-        if not order:
-            return {"ok": False, "message": "الطلب غير موجود."}
-        if order["order_status"] == "supplier_outcome_unknown" and not force:
-            return {
-                "ok": False,
-                "message": "لا يمكن استرداد الطلب تلقائياً ما دامت نتيجة المورد غير مؤكدة (Unknown). قم بالتسوية أولاً أو أكد الإجراء يدوياً.",
-            }
         now = utc_now_iso()
-        with self.storage.connection() as conn:
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT * FROM api_orders WHERE id = ?", (order_id,)).fetchone()
+            if not row:
+                return {"ok": False, "message": "الطلب غير موجود."}
+            order = dict(row)
+            if order["order_status"] == "refunded":
+                return {"ok": False, "message": "تم استرداد هذا الطلب مسبقاً."}
+            if order["order_status"] == "supplier_outcome_unknown" and not force:
+                return {
+                    "ok": False,
+                    "message": "لا يمكن استرداد الطلب تلقائياً ما دامت نتيجة المورد غير مؤكدة (Unknown). قم بالتسوية أولاً أو أكد الإجراء يدوياً.",
+                }
+            if order["source"] == "exported_api" and order["payment_status"] == "payment_confirmed" and order.get("api_client_id"):
+                refund_amt = float(order.get("selling_price") or 0.0)
+                if refund_amt > 0:
+                    cli = conn.execute("SELECT balance FROM api_clients WHERE id = ?", (order["api_client_id"],)).fetchone()
+                    if cli:
+                        new_bal = round(float(cli["balance"]) + refund_amt, 2)
+                        conn.execute("UPDATE api_clients SET balance = ?, updated_at = ? WHERE id = ?", (new_bal, now, order["api_client_id"]))
+                        conn.execute(
+                            """
+                            INSERT INTO api_client_transactions (
+                                client_id, order_ref, trans_type, amount, balance_after, idempotency_key, description, created_at
+                            ) VALUES (?, ?, 'order_refund', ?, ?, ?, ?, ?)
+                            """,
+                            (order["api_client_id"], order["order_ref"], refund_amt, new_bal, f"refund-{order['order_ref']}", f"استرداد طلب #{order['order_ref']}", now),
+                        )
             conn.execute(
                 """
                 UPDATE api_orders
@@ -1413,7 +1482,7 @@ class FulfillmentEngine:
             )
         self.storage.add_audit_log("admin", admin_id, "order_refunded", "order", order_id, details={"notes": notes})
         self.dispatch_client_webhook(order_id, "order.refunded")
-        return {"ok": True, "message": "تم تحديث حالة الطلب إلى مسترد (Refunded)."}
+        return {"ok": True, "message": "تم تحديث حالة الطلب إلى مسترد (Refunded) وإعادة الرصيد عند الاستحقاق."}
 
 
 class BackgroundReconciler:

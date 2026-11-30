@@ -656,6 +656,121 @@ class GoProUpgradeTestCase(unittest.TestCase):
             if prev_key is not None:
                 os.environ["GOPRO_ENCRYPTION_KEY"] = prev_key
 
+    def test_central_wallet_and_self_service_customer_api(self):
+        # 1. Central wallet: accounting vs actual funds, negative balance prevention, default auto-funding disabled
+        w0 = self.ext.central_wallet.get_wallet()
+        self.assertEqual(w0["auto_funding_enabled"], 0)
+        ok_neg, _, _ = self.ext.central_wallet.adjust_balance(amount=-100.0, bucket="actual", description="bad")
+        self.assertFalse(ok_neg)
+
+        ok_acc, w1, _ = self.ext.central_wallet.adjust_balance(amount=2000.0, bucket="accounting", description="accounting seed")
+        self.assertTrue(ok_acc)
+        self.assertEqual(w1["accounting_balance"], 2000.0)
+        self.assertEqual(w1["actual_available_funds"], 0.0)
+
+        ok_act, w2, _ = self.ext.central_wallet.adjust_balance(amount=1000.0, bucket="actual", description="actual funds")
+        self.assertTrue(ok_act)
+        self.assertEqual(w2["actual_available_funds"], 1000.0)
+
+        s1 = self._create_supplier("WalletSup", self.primary_url)
+        sup_row = self.ext.fulfillment.get_supplier(s1)
+        # Auto-funding blocked by default
+        can_fund, _ = self.ext.central_wallet.can_auto_fund(sup_row, 200.0, action="order")
+        self.assertFalse(can_fund)
+
+        # Enable global & supplier auto-funding + check daily/topup limits & unsupported topup capability
+        self.ext.central_wallet.update_settings({"auto_funding_enabled": True, "daily_spend_limit": 800.0, "max_auto_topup_amount": 300.0, "min_profit_margin": 50.0})
+        self.ext.fulfillment.update_supplier(s1, {"funding_mode": "auto_topup", "auto_funding_allowed": True, "max_auto_topup": 300.0})
+        sup_row = self.ext.fulfillment.get_supplier(s1)
+        # Supplier mock has no topup endpoint -> must reject unsupported auto_topup cleanly
+        can_top, reason_top = self.ext.central_wallet.can_auto_fund(sup_row, 200.0, action="topup")
+        self.assertFalse(can_top)
+        self.assertIn("لا تدعم", reason_top)
+
+        # Switch to auto_per_order and verify spending limit + profit summary
+        self.ext.fulfillment.update_supplier(s1, {"funding_mode": "auto_per_order"})
+        sup_row = self.ext.fulfillment.get_supplier(s1)
+        self.assertTrue(self.ext.central_wallet.can_auto_fund(sup_row, 400.0, action="order")[0])
+        self.assertFalse(self.ext.central_wallet.can_auto_fund(sup_row, 900.0, action="order")[0])  # > daily_spend_limit 800
+
+        # Duplicate spend idempotency check
+        self.ext.central_wallet.record_supplier_spend(supplier_id=s1, order_ref="ORD-SP-1", cost=400.0, funding_mode="auto_per_order", idempotency_key="spend-ORD-SP-1")
+        self.ext.central_wallet.record_supplier_spend(supplier_id=s1, order_ref="ORD-SP-1", cost=400.0, funding_mode="auto_per_order", idempotency_key="spend-ORD-SP-1")
+        self.assertEqual(self.ext.central_wallet.get_wallet()["actual_available_funds"], 600.0)
+
+        # 2. Self-service customer API: registration (auto & manual), topup approval, key rotation preserving balance/orders, refund
+        self.ext.fulfillment.create_mapping(
+            supplier_id=s1, local_product_key="canva_test", local_package_id="canva_1y",
+            selector_type="product_id", external_selector_value="canva_1y", supplier_cost=400.0,
+        )
+        # Manual approval mode first
+        self.ext.exported_api.update_api_controls(self_service_api_enabled=True, approval_mode="manual")
+        ok_m, _, res_m = self.ext.exported_api.register_self_service_client(50001, "ManualUser")
+        self.assertTrue(ok_m)
+        self.assertEqual(res_m["approval_status"], "pending")
+        self.assertIsNone(res_m["api_key"])
+        approved_res = self.ext.exported_api.approve_client(res_m["client_id"])
+        self.assertIsNotNone(approved_res["api_key"])
+
+        # Auto approval mode for second customer
+        self.ext.exported_api.update_api_controls(self_service_api_enabled=True, approval_mode="auto")
+        ok_a, _, res_a = self.ext.exported_api.register_self_service_client(50002, "AutoUser")
+        self.assertTrue(ok_a)
+        key1 = res_a["api_key"]
+        cid_a = res_a["client_id"]
+
+        # Manual topup request + admin approval
+        ok_t, _, top_info = self.ext.exported_api.create_topup_request(50002, 1000.0)
+        self.assertTrue(ok_t)
+        self.ext.exported_api.submit_topup_receipt(top_info["topup_id"], "file_id_123")
+        app_t, _, _ = self.ext.exported_api.approve_topup_request(top_info["topup_id"], admin_id=999001)
+        self.assertTrue(app_t)
+        # Duplicate topup approval blocked
+        self.assertFalse(self.ext.exported_api.approve_topup_request(top_info["topup_id"], admin_id=999001)[0])
+
+        # Apply 10% client discount, min balance 100, daily limit 2
+        self.ext.exported_api.update_client_settings(cid_a, {"discount_percent": 10.0, "min_balance_required": 100.0, "daily_order_limit": 2})
+
+        app = Flask("test_self_service")
+        app.register_blueprint(create_exported_api_blueprint(self.ext.exported_api))
+        client = app.test_client()
+
+        # Order with key1: 550 * 0.90 = 495
+        r_ord = client.post(
+            "/api/v1/orders",
+            headers={"Authorization": f"Bearer {key1}", "Idempotency-Key": "self-ord-1"},
+            json={"product_id": "canva_test", "package_id": "canva_1y", "quantity": 1, "customer_email": "self@example.com"},
+        )
+        self.assertEqual(r_ord.status_code, 201)
+        self.assertEqual(r_ord.get_json()["total_price"], 495.0)
+        ord_ref = r_ord.get_json()["order_id"]
+
+        # Rotate key -> old key immediately invalid, new key works & preserves balance/orders
+        ok_rot, _, rot_data = self.ext.exported_api.customer_rotate_key(50002)
+        self.assertTrue(ok_rot)
+        key2 = rot_data["api_key"]
+        self.assertEqual(client.get("/api/v1/balance", headers={"Authorization": f"Bearer {key1}"}).status_code, 401)
+        r_bal2 = client.get("/api/v1/balance", headers={"Authorization": f"Bearer {key2}"})
+        self.assertEqual(r_bal2.status_code, 200)
+        self.assertEqual(r_bal2.get_json()["balance"], 505.0)
+        self.assertEqual(client.get(f"/api/v1/orders/{ord_ref}", headers={"Authorization": f"Bearer {key2}"}).status_code, 200)
+
+        # Profit summary reflects completed order (495 - 400 = 95)
+        prof = self.ext.central_wallet.get_profit_summary()
+        self.assertGreaterEqual(prof["total_net_profit"], 95.0)
+
+        # Atomic refund restores balance once without duplicate refund
+        ord_row = self.ext.fulfillment.get_order_by_ref(ord_ref)
+        ref1 = self.ext.fulfillment.admin_mark_refunded(ord_row["id"], 999001, "refund test")
+        self.assertTrue(ref1["ok"])
+        ref2 = self.ext.fulfillment.admin_mark_refunded(ord_row["id"], 999001, "dup refund")
+        self.assertFalse(ref2["ok"])
+        self.assertEqual(self.ext.exported_api.get_client(cid_a)["balance"], 1000.0)
+
+        # Revoke customer key -> blocked
+        self.assertTrue(self.ext.exported_api.customer_revoke_key(50002)[0])
+        self.assertEqual(client.get("/api/v1/balance", headers={"Authorization": f"Bearer {key2}"}).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

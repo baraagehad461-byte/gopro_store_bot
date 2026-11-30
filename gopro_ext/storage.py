@@ -460,24 +460,115 @@ class ExtensionsStorage:
                         created_at TEXT NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(id DESC);
+
+                    CREATE TABLE IF NOT EXISTS central_supplier_wallet (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        accounting_balance REAL NOT NULL DEFAULT 0.0,
+                        actual_available_funds REAL NOT NULL DEFAULT 0.0,
+                        currency TEXT NOT NULL DEFAULT 'EGP',
+                        auto_funding_enabled INTEGER NOT NULL DEFAULT 0,
+                        daily_spend_limit REAL NOT NULL DEFAULT 0.0,
+                        max_auto_topup_amount REAL NOT NULL DEFAULT 0.0,
+                        min_profit_margin REAL NOT NULL DEFAULT 0.0,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS central_wallet_transactions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        supplier_id INTEGER,
+                        order_ref TEXT DEFAULT '',
+                        trans_type TEXT NOT NULL,
+                        balance_bucket TEXT NOT NULL DEFAULT 'both',
+                        amount REAL NOT NULL,
+                        accounting_after REAL NOT NULL,
+                        actual_after REAL NOT NULL,
+                        idempotency_key TEXT DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'completed',
+                        description TEXT NOT NULL,
+                        actor_id TEXT DEFAULT 'system',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_cw_tx_idem
+                        ON central_wallet_transactions(idempotency_key)
+                        WHERE idempotency_key != '';
+                    CREATE INDEX IF NOT EXISTS idx_cw_tx_created ON central_wallet_transactions(id DESC);
+
+                    CREATE TABLE IF NOT EXISTS api_topup_requests (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        request_ref TEXT NOT NULL UNIQUE,
+                        client_id INTEGER NOT NULL,
+                        telegram_user_id INTEGER NOT NULL,
+                        amount REAL NOT NULL,
+                        currency TEXT NOT NULL DEFAULT 'EGP',
+                        receipt_file_id TEXT DEFAULT '',
+                        sender_phone TEXT DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'awaiting_receipt',
+                        admin_id INTEGER,
+                        admin_notes TEXT DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (client_id) REFERENCES api_clients(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_api_topups_status ON api_topup_requests(status, id DESC);
+                    """
+                )
+
+                # Safe additive column migrations for existing gopro_extensions.sqlite3
+                sup_cols = {row["name"] for row in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
+                sup_additions = {
+                    "funding_mode": "TEXT NOT NULL DEFAULT 'prepaid_balance'",
+                    "auto_funding_allowed": "INTEGER NOT NULL DEFAULT 0",
+                    "max_auto_topup": "REAL NOT NULL DEFAULT 0.0",
+                    "min_balance_trigger": "REAL NOT NULL DEFAULT 0.0",
+                    "daily_spend_limit": "REAL NOT NULL DEFAULT 0.0",
+                }
+                for col, col_def in sup_additions.items():
+                    if col not in sup_cols:
+                        conn.execute(f"ALTER TABLE suppliers ADD COLUMN {col} {col_def}")
+
+                cli_cols = {row["name"] for row in conn.execute("PRAGMA table_info(api_clients)").fetchall()}
+                cli_additions = {
+                    "telegram_user_id": "INTEGER",
+                    "approval_status": "TEXT NOT NULL DEFAULT 'approved'",
+                    "min_balance_required": "REAL NOT NULL DEFAULT 0.0",
+                    "discount_percent": "REAL NOT NULL DEFAULT 0.0",
+                    "daily_order_limit": "INTEGER NOT NULL DEFAULT 0",
+                }
+                for col, col_def in cli_additions.items():
+                    if col not in cli_cols:
+                        conn.execute(f"ALTER TABLE api_clients ADD COLUMN {col} {col_def}")
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_api_clients_tg_uid
+                        ON api_clients(telegram_user_id)
+                        WHERE telegram_user_id IS NOT NULL
                     """
                 )
 
                 now = utc_now_iso()
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO ext_meta (meta_key, meta_value, updated_at)
-                    VALUES ('analytics_tracking_started_at', ?, ?)
-                    """,
-                    (now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO ext_meta (meta_key, meta_value, updated_at)
-                    VALUES ('schema_version', '1', ?)
+                    INSERT OR IGNORE INTO central_supplier_wallet (
+                        id, accounting_balance, actual_available_funds, currency,
+                        auto_funding_enabled, daily_spend_limit, max_auto_topup_amount,
+                        min_profit_margin, updated_at
+                    ) VALUES (1, 0.0, 0.0, 'EGP', 0, 0.0, 0.0, 0.0, ?)
                     """,
                     (now,),
                 )
+                for mk, mv in (
+                    ("analytics_tracking_started_at", now),
+                    ("schema_version", "2"),
+                    ("self_service_api_enabled", "1"),
+                    ("self_service_api_approval_mode", "auto"),
+                ):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO ext_meta (meta_key, meta_value, updated_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (mk, mv, now),
+                    )
                 conn.commit()
             finally:
                 conn.close()

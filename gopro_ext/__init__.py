@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from .analytics import AnalyticsService
+from .central_wallet import CentralWalletService
 from .exported_api import ExportedAPIService, create_exported_api_blueprint
 from .fulfillment import BackgroundReconciler, FulfillmentEngine
 from .referrals import ReferralService
@@ -17,6 +18,7 @@ from .telegram_ui import ExtensionTelegramUI
 @dataclass
 class ExtensionRegistry:
     storage: ExtensionsStorage
+    central_wallet: CentralWalletService
     fulfillment: FulfillmentEngine
     reconciler: BackgroundReconciler
     exported_api: ExportedAPIService
@@ -47,12 +49,14 @@ def initialize_extensions(
 ) -> ExtensionRegistry:
     """Create and wire all isolated extension services."""
     storage = ExtensionsStorage(db_path=db_path, legacy_db_path=legacy_db_path)
+    central_wallet = CentralWalletService(storage=storage)
     fulfillment = FulfillmentEngine(
         storage=storage,
         get_store_data_fn=get_store_data_fn,
         parse_price_fn=parse_price_fn,
         send_message_fn=send_message_fn,
         get_admin_ids_fn=get_admin_ids_fn,
+        central_wallet=central_wallet,
     )
     reconciler = BackgroundReconciler(fulfillment, interval_seconds=60)
     exported_api = ExportedAPIService(
@@ -60,6 +64,8 @@ def initialize_extensions(
         fulfillment=fulfillment,
         get_store_data_fn=get_store_data_fn,
         parse_price_fn=parse_price_fn,
+        send_message_fn=send_message_fn,
+        get_admin_ids_fn=get_admin_ids_fn,
     )
     analytics = AnalyticsService(storage=storage)
     referrals = ReferralService(
@@ -77,6 +83,7 @@ def initialize_extensions(
         telegram_ui = ExtensionTelegramUI(
             bot=bot,
             storage=storage,
+            central_wallet=central_wallet,
             fulfillment=fulfillment,
             exported_api=exported_api,
             analytics=analytics,
@@ -96,6 +103,7 @@ def initialize_extensions(
 
     return ExtensionRegistry(
         storage=storage,
+        central_wallet=central_wallet,
         fulfillment=fulfillment,
         reconciler=reconciler,
         exported_api=exported_api,
