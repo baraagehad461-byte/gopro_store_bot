@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import html
 import json
+import logging
+from functools import wraps
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote_plus
 
@@ -50,6 +52,18 @@ ORDER_STATUS_AR = {
     "refunded": "↩️ مسترد",
     "requires_admin_attention": "🚨 يتطلب تدخل الإدارة",
 }
+
+
+def _report_referral_view_errors(view: Callable[..., None]) -> Callable[..., None]:
+    @wraps(view)
+    def wrapped(self: ExtensionTelegramUI, chat_id: int, user_id: int, call: Any = None) -> None:
+        try:
+            view(self, chat_id, user_id, call)
+        except Exception:
+            logging.getLogger(__name__).exception("Referral view failed: %s", view.__name__)
+            self._send_referral_error(chat_id)
+
+    return wrapped
 
 
 class ExtensionTelegramUI:
@@ -99,14 +113,11 @@ class ExtensionTelegramUI:
     def get_bot_username(self) -> str:
         if self._bot_username_cache:
             return self._bot_username_cache
-        try:
-            me = self.bot.get_me()
-            if me and getattr(me, "username", None):
-                self._bot_username_cache = str(me.username)
-                return self._bot_username_cache
-        except Exception:
-            pass
-        return "GoProStoreBot"
+        username = getattr(self.bot.get_me(), "username", None)
+        if not username:
+            raise RuntimeError("Telegram did not return the bot username.")
+        self._bot_username_cache = username
+        return username
 
     @staticmethod
     def _esc(val: Any) -> str:
@@ -124,6 +135,7 @@ class ExtensionTelegramUI:
     # ------------------------------------------------------------------
     # Customer Interfaces: Referrals & Reward Center
     # ------------------------------------------------------------------
+    @_report_referral_view_errors
     def show_customer_referrals(self, chat_id: int, user_id: int, call: Any = None) -> None:
         uname = self.get_bot_username()
         link = self.referrals.build_referral_link(user_id, uname)
@@ -133,7 +145,12 @@ class ExtensionTelegramUI:
         prog_lines: List[str] = []
         for item in progress_list[:5]:
             c = item["campaign"]
-            status_ico = "✅ مؤهل" if item["eligible"] else f"⏳ متبقي {item['remaining_referrals']}"
+            if item["eligible"]:
+                status_ico = "✅ مؤهل"
+            elif item["remaining_referrals"]:
+                status_ico = f"⏳ متبقي {item['remaining_referrals']}"
+            else:
+                status_ico = "المطالبة غير متاحة حالياً"
             prog_lines.append(
                 f"• <b>{self._esc(c['name'])}</b>: {item['current_referrals']}/{item['required_referrals']} ({status_ico})"
             )
@@ -165,6 +182,7 @@ class ExtensionTelegramUI:
         else:
             self.bot.send_message(chat_id, text, reply_markup=markup, disable_web_page_preview=True)
 
+    @_report_referral_view_errors
     def show_customer_rewards(self, chat_id: int, user_id: int, call: Any = None) -> None:
         progress_list = self.referrals.get_customer_campaign_progress(user_id)
         stats = self.referrals.get_user_referral_stats(user_id)
@@ -839,6 +857,22 @@ class ExtensionTelegramUI:
         elif chat_id:
             self.bot.send_message(chat_id, text, reply_markup=markup)
 
+    def _send_referral_error(self, chat_id: int) -> None:
+        self.bot.send_message(
+            chat_id, "⚠️ تعذّر عرض الإحالات أو إتمام الإجراء. حدّث مركز المكافآت للتحقق من حالة طلبك.",
+        )
+
+    def _report_referral_callback_errors(self, handler: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(handler)
+        def wrapped(call: Any) -> None:
+            try:
+                handler(call)
+            except Exception:
+                logging.getLogger(__name__).exception("Referral callback failed: %s", handler.__name__)
+                self._send_referral_error(call.message.chat.id)
+
+        return wrapped
+
     # ------------------------------------------------------------------
     # Register Callback & Text Handlers
     # ------------------------------------------------------------------
@@ -868,13 +902,16 @@ class ExtensionTelegramUI:
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("cust_claim_"))
         @self.safe_callback
+        @self._report_referral_callback_errors
         def _cust_claim_cb(call):
             cid_str = call.data.replace("cust_claim_", "")
             if not cid_str.isdigit():
                 bot.answer_callback_query(call.id, "معرف حملة غير صالح.", show_alert=True)
                 return
-            ok, msg_txt, _ = self.referrals.claim_reward(call.from_user.id, int(cid_str))
-            bot.answer_callback_query(call.id, "تمت معالجة الطلب!" if ok else "تنبيه!", show_alert=False)
+            bot.answer_callback_query(call.id)
+            _, msg_txt, _ = self.referrals.claim_reward(
+                call.from_user.id, int(cid_str), manual_delivery=True,
+            )
             bot.send_message(call.message.chat.id, msg_txt)
             self.show_customer_rewards(call.message.chat.id, call.from_user.id)
 
@@ -944,6 +981,7 @@ class ExtensionTelegramUI:
 
         @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_referrals")
         @self.safe_callback
+        @self._report_referral_callback_errors
         def _adm_referrals(call):
             if self._deny_non_admin(call):
                 return
@@ -1592,6 +1630,7 @@ class ExtensionTelegramUI:
 
         @bot.callback_query_handler(func=lambda c: c.data == "ext_adm_ref_claims")
         @self.safe_callback
+        @self._report_referral_callback_errors
         def _adm_ref_claims(call):
             if self._deny_non_admin(call):
                 return
@@ -1623,6 +1662,7 @@ class ExtensionTelegramUI:
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ref_clm_app_"))
         @self.safe_callback
+        @self._report_referral_callback_errors
         def _adm_ref_clm_app(call):
             if self._deny_non_admin(call):
                 return
@@ -2415,9 +2455,14 @@ class ExtensionTelegramUI:
 
         if action == "ext_ref_claim_deliver":
             clm_id = state["claim_id"]
-            self.admin_states.pop(admin_id, None)
             note = "" if text.lower() == "/skip" else text
-            ok, msg_txt = self.referrals.admin_approve_claim(clm_id, admin_id, delivery_note=note)
+            try:
+                ok, msg_txt = self.referrals.admin_approve_claim(clm_id, admin_id, delivery_note=note)
+            except Exception:
+                logging.getLogger(__name__).exception("Referral claim approval failed: %s", clm_id)
+                self.bot.reply_to(message, "⚠️ تعذّر تأكيد نتيجة الاعتماد. راجع حالة المطالبة أو حاول مرة أخرى.")
+                return True
+            self.admin_states.pop(admin_id, None)
             self.bot.reply_to(message, f"{'✅' if ok else '❌'} {msg_txt}")
             return True
 

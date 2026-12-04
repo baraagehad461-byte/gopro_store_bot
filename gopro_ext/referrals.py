@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import html
 import secrets
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -63,7 +64,7 @@ class ReferralService:
     # Referral Codes & Attribution
     # ------------------------------------------------------------------
     def get_or_create_referral_code(self, user_id: int) -> str:
-        with self.storage.connection() as conn:
+        with self.storage.immediate_transaction() as conn:
             row = conn.execute("SELECT code FROM referral_codes WHERE user_id = ?", (int(user_id),)).fetchone()
             if row:
                 return str(row["code"])
@@ -428,7 +429,7 @@ class ReferralService:
                         SELECT COUNT(*) AS c FROM referral_claims
                         WHERE campaign_id = ? AND status NOT IN ('cancelled', 'rejected')
                         """,
-                        (int(camp["id"])),
+                        (int(camp["id"]),),
                     ).fetchone()["c"]
                 )
                 max_per_user = int(camp.get("max_claims_per_user") or 1)
@@ -470,6 +471,7 @@ class ReferralService:
         campaign_id: int,
         *,
         now_dt: Optional[datetime.datetime] = None,
+        manual_delivery: bool = False,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """Atomically validate eligibility and create/process a referral reward claim."""
         now = now_dt or datetime.datetime.now(datetime.timezone.utc)
@@ -529,6 +531,8 @@ class ReferralService:
                 if not ok_prod:
                     return False, err_prod, None
 
+            manual_claim = manual_delivery and rtype in ("free_product", "free_subscription", "product_activation")
+            initial_status = "pending_admin_approval" if manual_claim else "pending"
             claim_ref = f"CLM-{secrets.token_hex(4).upper()}"
             referrals_used = req if camp.get("consume_referrals") else 0
 
@@ -538,7 +542,7 @@ class ReferralService:
                     claim_ref, campaign_id, user_id, referrals_used, reward_type,
                     target_product_key, target_package_id, status, entitlement_preserved,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     claim_ref,
@@ -548,6 +552,7 @@ class ReferralService:
                     rtype,
                     prod_key,
                     pkg_id,
+                    initial_status,
                     now_iso,
                     now_iso,
                 ),
@@ -640,25 +645,30 @@ class ReferralService:
             }
 
         # Product / Subscription / Activation rewards
-        is_supplier_linked = self.fulfillment.has_active_mappings(prod_key, pkg_id)
-        allow_auto = bool(camp.get("auto_fulfill"))
-        allow_paid_supplier = bool(camp.get("allow_paid_supplier_auto_fulfill"))
+        if not manual_claim:
+            is_supplier_linked = self.fulfillment.has_active_mappings(prod_key, pkg_id)
+            allow_auto = bool(camp.get("auto_fulfill"))
+            allow_paid_supplier = bool(camp.get("allow_paid_supplier_auto_fulfill"))
+            if not allow_auto or (is_supplier_linked and not allow_paid_supplier):
+                with self.storage.connection() as conn:
+                    conn.execute(
+                        "UPDATE referral_claims SET status = 'pending_admin_approval', notes = 'بانتظار موافقة وتسليم الإدارة.', updated_at = ? WHERE id = ?",
+                        (utc_now_iso(), claim_id),
+                    )
+                manual_claim = True
 
-        if (is_supplier_linked and not (allow_auto and allow_paid_supplier)) or (not is_supplier_linked and not allow_auto):
-            with self.storage.connection() as conn:
-                conn.execute(
-                    "UPDATE referral_claims SET status = 'pending_admin_approval', notes = 'بانتظار موافقة وتسليم الإدارة.', updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), claim_id),
-                )
+        if manual_claim:
+            campaign_name = html.escape(camp["name"])
             self._notify_admins(
                 f"🎁 <b>مطالبة مكافأة إحالة جديدة بانتظار الاعتماد/التسليم:</b>\n"
                 f"🔖 المرجع: <code>{claim_ref}</code>\n"
                 f"👤 المستخدم: <code>{user_id}</code>\n"
-                f"🏆 الحملة: <b>{camp['name']}</b>\n"
-                f"📦 المنتج: {prod_name} / {pkg_name}"
+                f"🏆 الحملة: <b>{campaign_name}</b>\n"
+                f"📦 المنتج: {html.escape(prod_name)} / {html.escape(pkg_name)}\n"
+                "افتح إدارة الإحالات ← المطالبات المعلقة للاعتماد والتسليم اليدوي."
             )
             return True, (
-                f"✅ تم تسجيل استحقاقك لمكافأة <b>{camp['name']}</b> بنجاح!\n"
+                f"✅ تم تسجيل استحقاقك لمكافأة <b>{campaign_name}</b> بنجاح!\n"
                 f"🔢 المرجع: <code>{claim_ref}</code>\n"
                 "⏳ الطلب بانتظار موافقة وتسليم الإدارة، وحقك محفوظ بالكامل."
             ), {"claim_id": claim_id, "claim_ref": claim_ref, "status": "pending_admin_approval"}
@@ -735,15 +745,15 @@ class ReferralService:
         ), {"claim_id": claim_id, "claim_ref": claim_ref, "status": "failed_preserved", "order_id": order_id}
 
     def admin_approve_claim(self, claim_id: int, admin_id: Any, delivery_note: str = "") -> Tuple[bool, str]:
-        with self.storage.connection() as conn:
-            row = conn.execute("SELECT * FROM referral_claims WHERE id = ?", (int(claim_id),)).fetchone()
-        if not row:
-            return False, "المطالبة غير موجودة."
-        claim = dict(row)
-        if claim["status"] == "completed":
-            return False, "تم تنفيذ هذه المطالبة مسبقاً."
-        now = utc_now_iso()
-        with self.storage.connection() as conn:
+        with self.storage.immediate_transaction() as conn:
+            claim = conn.execute("SELECT * FROM referral_claims WHERE id = ?", (int(claim_id),)).fetchone()
+            if not claim:
+                return False, "المطالبة غير موجودة."
+            if claim["status"] == "completed":
+                return False, "تم تنفيذ هذه المطالبة مسبقاً."
+            if claim["status"] not in ("pending_admin_approval", "failed_preserved"):
+                return False, "المطالبة ليست في حالة انتظار التسليم اليدوي."
+            now = utc_now_iso()
             conn.execute(
                 "UPDATE referral_claims SET status = 'completed', notes = ?, updated_at = ? WHERE id = ?",
                 (delivery_note or "تم الاعتماد والتسليم بواسطة الإدارة.", now, int(claim_id)),
@@ -755,7 +765,7 @@ class ReferralService:
                     int(claim["user_id"]),
                     f"🎉 <b>تم اعتماد وتسليم مكافأة الإحالة الخاصة بك!</b>\n"
                     f"🔖 المرجع: <code>{claim['claim_ref']}</code>\n"
-                    + (f"📦 <b>التفاصيل:</b>\n<code>{delivery_note}</code>" if delivery_note else ""),
+                    + (f"📦 <b>التفاصيل:</b>\n<code>{html.escape(delivery_note)}</code>" if delivery_note else ""),
                 )
             except Exception:
                 pass
