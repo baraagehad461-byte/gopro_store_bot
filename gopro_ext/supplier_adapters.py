@@ -573,6 +573,14 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
                     for field in fields:
                         if node.get(field):
                             return node[field], ""
+                    # Nice Shop returns the complete list plus a singular alias.
+                    # Prefer the list so multi-quantity purchases are not truncated.
+                    keys = node.get("delivered_keys")
+                    if isinstance(keys, list) and keys and all(isinstance(k, str) and k.strip() for k in keys):
+                        return "\n".join(keys), ""
+                    key = node.get("delivered_key")
+                    if isinstance(key, str) and key.strip():
+                        return key, ""
                     selected = {field: node[field] for field in artifacts if node.get(field)}
                     if selected:
                         return selected, ""
@@ -616,12 +624,16 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         ).lower()
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
         if is_nice_store(self.base_url):
-            reported = next(
-                (extract_json_path(data, path) for path in ("order_id", "data.order_id", "order.id", "data.order.id")
-                 if extract_json_path(data, path) is not None),
-                None,
-            )
-            if reported is not None and str(reported) != str(external_order_id):
+            # The same order has a numeric order_id and an ORD-... public_id.
+            # Validate the requested identifier against its own namespace.
+            requested = str(external_order_id)
+            internal_ids = {str(value) for path in ("order_id", "data.order_id", "order.order_id",
+                            "data.order.order_id", "order.id", "data.order.id")
+                            if (value := extract_json_path(data, path)) is not None}
+            public_ids = {str(value) for path in ("public_id", "data.public_id", "order.public_id",
+                          "data.order.public_id") if (value := extract_json_path(data, path)) is not None}
+            reported = public_ids if requested.startswith("ORD-") and public_ids else internal_ids
+            if reported and reported != {requested}:
                 raise SupplierAPIError("مرجع الطلب في رد Nice Store لا يطابق المرجع المطلوب.",
                                        raw_code="delivery_order_mismatch")
         delivery, delivery_issue = self._delivery_result(
