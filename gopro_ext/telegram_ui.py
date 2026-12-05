@@ -157,127 +157,91 @@ class ExtensionTelegramUI:
     # ------------------------------------------------------------------
     @_report_referral_view_errors
     def show_customer_referrals(self, chat_id: int, user_id: int, call: Any = None) -> None:
-        uname = self.get_bot_username()
-        link = self.referrals.build_referral_link(user_id, uname)
-        stats = self.referrals.get_user_referral_stats(user_id)
-        progress_list = self.referrals.get_customer_campaign_progress(user_id)
-
-        prog_lines: List[str] = []
-        for item in progress_list[:5]:
-            c = item["campaign"]
-            if item["eligible"]:
-                status_ico = "✅ مؤهل"
-            elif item["remaining_referrals"]:
-                status_ico = f"⏳ متبقي {item['remaining_referrals']}"
-            else:
-                status_ico = "المطالبة غير متاحة حالياً"
-            prog_lines.append(
-                f"• <b>{self._esc(c['name'])}</b>: {item['current_referrals']}/{item['required_referrals']} ({status_ico})"
-            )
-        prog_text = "\n".join(prog_lines) if prog_lines else "لا توجد حملات مكافآت نشطة حالياً."
-
-        text = (
-            "🎁 <b>الإحالات والدعوات | GoPro Referrals</b>\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            "🔗 <b>رابط الدعوة الخاص بك:</b>\n"
-            f"<code>{self._esc(link)}</code>\n"
-            "<i>(شارك الرابط مع أصدقائك؛ يُحتسب الصديق عند بدء البوت لأول مرة عبر رابطك)</i>\n\n"
-            f"👥 <b>إجمالي الدعوات المسجلة:</b> {stats['total_invitations']}\n"
-            f"✅ <b>الإحالات الصالحة:</b> {stats['valid_referrals']}\n"
-            f"⏳ <b>إحالات قيد التحقق:</b> {stats['pending_referrals']}\n\n"
-            f"🏆 <b>التقدم في الحملات الحالية:</b>\n{prog_text}\n"
-            "━━━━━━━━━━━━━━━━━━━"
-        )
-        share_txt = quote_plus("جرب بوت متجر GoPro Store للاشتراكات والذكاء الاصطناعي من خلال رابطي:")
-        share_url = f"https://t.me/share/url?url={quote_plus(link)}&text={share_txt}"
-
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(
-            inline_button("📤 مشاركة رابط الدعوة", "success", url=share_url),
-            inline_button("🏆 المكافآت والتفعيل بالدعوات", "success", callback_data="cust_rewards"),
-            types.InlineKeyboardButton("🔄 تحديث الإحصائيات", callback_data="cust_referrals"),
-        )
-        if call:
-            self.safe_edit(call, text, reply_markup=markup)
-        else:
-            self.bot.send_message(chat_id, text, reply_markup=markup, disable_web_page_preview=True)
+        self._show_free_activation(chat_id, user_id, call)
 
     @_report_referral_view_errors
     def show_customer_rewards(self, chat_id: int, user_id: int, call: Any = None) -> None:
-        progress_list = self.referrals.get_customer_campaign_progress(user_id)
+        self._show_free_activation(chat_id, user_id, call)
+
+    def _show_free_activation(self, chat_id: int, user_id: int, call: Any = None) -> None:
+        link = self.referrals.build_referral_link(user_id, self.get_bot_username())
         stats = self.referrals.get_user_referral_stats(user_id)
-
-        lines: List[str] = [
-            "🏆 <b>مركز المكافآت والتفعيل بالدعوات</b>",
-            "━━━━━━━━━━━━━━━━━━━",
+        progress = self.referrals.get_customer_campaign_progress(user_id)
+        lines = [
+            "🎉 <b>ادعُ أصدقاءك واحصل على تفعيل مجاني!</b>",
+            "✨ كل صديق جديد مؤهل = دعوة صالحة جديدة",
+            "",
         ]
-        markup = types.InlineKeyboardMarkup(row_width=1)
-
-        if not progress_list:
-            lines.append("لا توجد حملات مكافآت متاحة حالياً.")
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        share_text = quote_plus("انضم إلى GoPro Store من خلال رابط دعوتي:")
+        share = inline_button("🚀 مشاركة", "primary",
+                              url=f"https://t.me/share/url?url={quote_plus(link)}&text={share_text}")
+        copy_button = None
+        try:
+            copy_type = getattr(types, "CopyTextButton", None)
+            if copy_type is not None and len(link) <= 256:
+                candidate = inline_button("📋 نسخ الرابط", "success", copy_text=copy_type(text=link))
+                if candidate.to_dict().get("copy_text"):
+                    copy_button = candidate
+        except (TypeError, AttributeError, ValueError):
+            pass
+        if copy_button is not None:
+            markup.add(copy_button, share)
         else:
-            for item in progress_list:
+            markup.add(share)
+
+        if progress:
+            summary = ["🎁 <b>المكافآت المتاحة</b>"]
+            for item in progress[:12]:
                 c = item["campaign"]
-                copy = self.referrals.campaign_copy(c["id"])
-                r_label = REWARD_TYPE_LABELS.get(c["reward_type"], c["reward_type"])
-                elig_label = ELIGIBILITY_MODE_LABELS.get(c.get("eligibility_mode", "start"), "بدء البوت")
-                reward_detail = r_label
-                if c["reward_type"] == "fixed_discount":
-                    reward_detail += f" ({c['fixed_discount']}ج)"
-                elif c["reward_type"] == "percentage_discount":
-                    reward_detail += f" ({c['percentage_discount']}%)"
-                elif c["reward_type"] == "wallet_credit":
-                    reward_detail += f" ({c['wallet_credit_amount']}ج)"
-                if c.get("target_product_key"):
-                    reward_detail += f" — {c['target_product_key']}"
-                    if c.get("target_package_id"):
-                        reward_detail += f" ({c['target_package_id']})"
-
-                lines.append(
-                    f"🎯 <b>{self._esc(c['name'])}</b>\n"
-                    f"🎁 المكافأة: <b>{self._esc(reward_detail)}</b>\n"
-                    f"📌 الشرط: {self._esc(elig_label)}\n"
-                    f"📊 التقدم: <b>{item['current_referrals']} / {item['required_referrals']}</b> | المتبقي: <b>{item['remaining_referrals']}</b>\n"
-                    f"🔁 المطالبات: {item['user_claims']} / {item['max_claims_per_user']}"
-                )
-                if c.get("description"):
-                    lines.append(f"📝 {self._esc(c['description'])}")
-                lines.append("───────────────")
-                markup.add(types.InlineKeyboardButton(f"تفاصيل {c['name'][:30]}", callback_data=f"cust_campaign_{c['id']}"))
-                if item["eligible"]:
-                    markup.add(
-                        inline_button(
-                            copy.get("claim_button") or f"🎁 المطالبة بمكافأة: {c['name'][:28]}", "success",
-                            callback_data=f"cust_claim_{c['id']}",
-                        )
-                    )
-
+                current = int(item["current_referrals"])
+                required = int(item["required_referrals"])
+                filled = max(0, min(10, current * 10 // max(1, required)))
+                bar = "🟩" * filled + "⬜" * (10 - filled)
+                name = self._esc(str(c["name"])[:80])
+                summary.append(f"<b>{name}</b> — {required} دعوة\n{bar}  <b>{current}/{required}</b>")
+            if len(progress) > 12:
+                summary.append(f"و{len(progress) - 12} حملات أخرى في الأزرار بالأسفل.")
+            lines.append("<blockquote>" + "\n\n".join(summary) + "</blockquote>")
+        else:
+            lines.append("لا توجد حملات مكافآت نشطة حالياً.")
+        lines.extend([
+            "",
+            "🔗 <b>رابط دعوتك الشخصي:</b>",
+            f"<code>{self._esc(link)}</code>",
+            "اضغط على الرابط لنسخه.",
+            "",
+            f"🎯 إجمالي: <b>{stats['total_invitations']}</b>  •  ✅ صالحة: <b>{stats['valid_referrals']}</b>  •  ⏳ معلقة: <b>{stats['pending_referrals']}</b>",
+            "👥 الدعوات للأعضاء الجدد فقط، دون تكرار. لكل حملة شروطها الخاصة.",
+        ])
+        for item in progress:
+            c = item["campaign"]
+            current, required = item["current_referrals"], item["required_referrals"]
+            label = f"🎁 {str(c['name'])[:45]} ({current}/{required})"
+            if item["eligible"]:
+                markup.add(inline_button(label, "success", callback_data=f"cust_campaign_{c['id']}"))
+            else:
+                markup.add(types.InlineKeyboardButton(label, callback_data=f"cust_campaign_{c['id']}"))
         if stats["claims"]:
-            lines.append("\n📜 <b>آخر المكافآت المطالب بها:</b>")
             status_map = {
-                "completed": "✅ مكتمل",
-                "processing": "⚙️ قيد التنفيذ",
-                "pending_admin_approval": "⏳ بانتظار مراجعة الإدارة",
-                "approved": "✅ تم القبول وبانتظار التسليم",
-                "delivering": "🕒 جارٍ إرسال التسليم",
-                "delivery_uncertain": "⚠️ التسليم يحتاج مراجعة الإدارة",
-                "rejected": "❌ مرفوض",
-                "failed_preserved": "🛡 محفوظ الحق للمراجعة",
+                "completed": "✅ مكتمل", "processing": "⚙️ قيد التنفيذ",
+                "pending_admin_approval": "⏳ بانتظار الإدارة",
+                "approved": "✅ مقبول وبانتظار التسليم",
+                "delivering": "🕒 جارٍ التسليم", "delivery_uncertain": "⚠️ يحتاج مراجعة",
+                "rejected": "❌ مرفوض", "failed_preserved": "🛡 محفوظ للمراجعة",
                 "cancelled": "🚫 ملغي",
             }
+            lines.append("\n📜 <b>آخر مطالباتك:</b>")
             for cl in stats["claims"][:5]:
-                st = status_map.get(cl["status"], cl["status"])
-                lines.append(f"• <code>{cl['claim_ref']}</code> — {self._esc(cl['campaign_name'])} ({st})")
-
-        markup.add(
-            inline_button("🔗 رابط الدعوة والإحالات", "success", callback_data="cust_referrals"),
-            types.InlineKeyboardButton("🔄 تحديث", callback_data="cust_rewards"),
-        )
+                state = status_map.get(cl["status"], cl["status"])
+                lines.append(f"• <code>{self._esc(cl['claim_ref'])}</code> — {self._esc(str(cl['campaign_name'])[:70])} ({self._esc(state)})")
+        markup.add(types.InlineKeyboardButton("🔄 تحديث", callback_data="cust_rewards"))
+        markup.add(types.InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cust_free_main"))
         text = "\n".join(lines)
         if call:
             self.safe_edit(call, text, reply_markup=markup)
         else:
-            self.bot.send_message(chat_id, text, reply_markup=markup)
+            self.bot.send_message(chat_id, text, reply_markup=markup, disable_web_page_preview=True)
 
     # ------------------------------------------------------------------
     # Checkout Referral Discount Integration
@@ -934,7 +898,7 @@ class ExtensionTelegramUI:
                 markup.add(inline_button(
                     copy.get("claim_button") or "🎁 المطالبة بالمكافأة", "success", callback_data=f"cust_claim_{campaign['id']}",
                 ))
-            markup.add(inline_button("🏆 مركز المكافآت", "success", callback_data="cust_rewards"))
+            markup.add(inline_button("🎁 رجوع للتفعيل المجاني", "success", callback_data="cust_rewards"))
         banner = copy.get("banner_file_id")
         if banner:
             try:

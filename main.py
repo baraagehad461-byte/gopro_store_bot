@@ -801,18 +801,13 @@ def get_chatgpt_business_info():
 # ================= Keyboards =================
 def get_main_menu_keyboard(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    browse_btn = types.KeyboardButton("🛍 تصفح المنتجات")
-    orders_btn = types.KeyboardButton("📦 سجل مشترياتي")
-    wallet_btn = reply_button("💰 محفظتي", "success")
-    account_btn = types.KeyboardButton("👤 بيانات حسابي / ID")
-    referrals_btn = reply_button("🎁 الإحالات والدعوات", "success")
-    rewards_btn = reply_button("🏆 المكافآت والتفعيل بالدعوات", "success")
-    api_btn = reply_button("🔑 إدارة API", "success")
-    support_btn = reply_button("💬 الدعم الفني", "success")
-    markup.add(browse_btn, orders_btn)
-    markup.add(wallet_btn, account_btn)
-    markup.add(referrals_btn, rewards_btn)
-    markup.add(api_btn, support_btn)
+    markup.add(reply_button("🛍 تصفح المنتجات", "success"))
+    markup.add(reply_button("💰 محفظتي", "success"),
+               reply_button("📦 سجل مشترياتي", "primary"))
+    markup.add(reply_button("🎁 تفعيل مجاني", "success"))
+    markup.add(reply_button("👤 بيانات حسابي / ID", "primary"),
+               reply_button("🔑 إدارة API", "primary"))
+    markup.add(reply_button("💬 الدعم الفني", "primary"))
     if is_admin(user_id):
         markup.add(types.KeyboardButton("🛠 لوحة الإدارة"))
     return markup
@@ -1007,6 +1002,12 @@ def start_new_order(user_id, prod_key, pkg_id):
     return state
 
 # ================= Bot Handlers =================
+@bot.callback_query_handler(func=lambda c: c.data == "cust_free_main")
+@safe_callback
+def handle_free_activation_main(call):
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, "🏠 القائمة الرئيسية", reply_markup=get_main_menu_keyboard(call.from_user.id))
+
 def show_public_start_section(chat_id, user_id, section):
     if _ext is None or _ext.telegram_ui is None:
         bot.send_message(chat_id, "⚠️ هذا القسم غير متاح مؤقتاً. حاول مرة أخرى لاحقاً.")
@@ -2036,7 +2037,7 @@ def handle_text_messages(message):
     if not require_subscription(user_id, message.chat.id):
         return
 
-    if text in ("🎁 الإحالات والدعوات", "الإحالات والدعوات", "/referrals"):
+    if text in ("🎁 تفعيل مجاني", "تفعيل مجاني", "🎁 الإحالات والدعوات", "الإحالات والدعوات", "/referrals"):
         if _ext is not None and _ext.telegram_ui is not None:
             _ext.telegram_ui.show_customer_referrals(message.chat.id, user_id)
         return
@@ -2044,6 +2045,10 @@ def handle_text_messages(message):
     if text in ("🏆 المكافآت والتفعيل بالدعوات", "المكافآت والتفعيل بالدعوات", "/rewards"):
         if _ext is not None and _ext.telegram_ui is not None:
             _ext.telegram_ui.show_customer_rewards(message.chat.id, user_id)
+        return
+
+    if text == "🏠 القائمة الرئيسية":
+        bot.send_message(message.chat.id, "🏠 القائمة الرئيسية", reply_markup=get_main_menu_keyboard(user_id))
         return
 
     if text in ("🔑 إدارة API", "إدارة API", "/api"):
