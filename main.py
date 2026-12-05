@@ -27,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 
 import telebot
 from telebot import types
+from button_styles import inline_button, reply_button
 
 try:
     from keep_alive import keep_alive
@@ -69,12 +70,7 @@ def safe_callback(func):
         try:
             user_id = call.from_user.id
             track_user_activity(call.from_user)
-            if call.data != "check_join" and not is_admin(user_id) and not is_user_subscribed(user_id):
-                try:
-                    bot.answer_callback_query(call.id, "⚠️ يجب الاشتراك في جروب المتجر أولاً للاستمرار!", show_alert=True)
-                except Exception:
-                    pass
-                send_force_join_message(call.message.chat.id)
+            if not require_subscription(user_id, call.message.chat.id if call.message else user_id, call=call):
                 return
             func(call)
         except Exception as e:
@@ -531,36 +527,78 @@ def remove_existing_admin(user_id):
     return True, "تم حذف المشرف بنجاح."
 
 # ================= Mandatory Channel / Group Subscription =================
+REQUIRED_CHANNEL = "@gopro_store_channel"
+REQUIRED_CHANNEL_URL = "https://t.me/gopro_store_channel"
+SUBSCRIPTION_CHECK_UNAVAILABLE = "⚠️ تعذّر التحقق من الاشتراك عبر تيليجرام حالياً. حاول مرة أخرى بعد قليل."
+PUBLIC_START_SECTIONS = frozenset(("referrals", "rewards"))
+PUBLIC_JOIN_CALLBACKS = {f"check_join:{section}": section for section in PUBLIC_START_SECTIONS}
+
 def is_user_subscribed(user_id):
     if is_admin(user_id):
         return True
-    try:
-        member = bot.get_chat_member(REQUIRED_GROUP, user_id)
-        if member.status in ("member", "administrator", "creator", "restricted"):
-            return True
-        return False
-    except Exception as e:
-        err_msg = str(e).lower()
-        if "user not found" in err_msg or "user_not_participant" in err_msg or "participant" in err_msg:
+    for chat in (REQUIRED_GROUP, REQUIRED_CHANNEL):
+        try:
+            member = bot.get_chat_member(chat, user_id)
+        except telebot.apihelper.ApiTelegramException as exc:
+            if exc.error_code == 400 and (exc.description or "").lower().strip().removeprefix("bad request: ") in (
+                "user_not_participant", "user not participant",
+            ):
+                return False
+            return None
+        except Exception:
+            return None
+        status = getattr(member, "status", None)
+        if status in ("left", "kicked"):
             return False
-        # Fail open if bot is not in group or group is inaccessible to avoid locking everyone out
-        print(f"Warning in is_user_subscribed for user {user_id}: {e}")
-        return True
+        if status == "restricted":
+            if getattr(member, "is_member", None) is False:
+                return False
+            if getattr(member, "is_member", None) is not True:
+                return None
+        elif status not in ("member", "administrator", "creator"):
+            return None
+    return True
 
-def get_force_join_markup():
+def require_subscription(user_id, chat_id, *, section=None, call=None):
+    status = is_user_subscribed(user_id)
+    if status is True:
+        return True
+    if call:
+        notice = SUBSCRIPTION_CHECK_UNAVAILABLE if status is None else "اشترك في مجموعة المتجر وقناته للاستمرار."
+        try:
+            bot.answer_callback_query(call.id, notice, show_alert=True)
+        except Exception:
+            if status is None:
+                bot.send_message(chat_id, notice, reply_markup=get_force_join_markup(section))
+    if status is False:
+        send_force_join_message(chat_id, section=section)
+    elif not call:
+        bot.send_message(chat_id, SUBSCRIPTION_CHECK_UNAVAILABLE, reply_markup=get_force_join_markup(section))
+    return False
+
+def verify_pending_referral(user_id):
+    if _ext is not None:
+        try:
+            _ext.referrals.mark_user_group_verified(user_id)
+        except Exception:
+            print("Could not confirm pending referral after membership verification.")
+
+def get_force_join_markup(section=None):
+    callback_data = f"check_join:{section}" if section in PUBLIC_START_SECTIONS else "check_join"
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
         types.InlineKeyboardButton("📢 انضمام إلى الجروب", url=REQUIRED_GROUP_URL),
-        types.InlineKeyboardButton("✅ تحقق من الاشتراك", callback_data="check_join")
+        types.InlineKeyboardButton("📢 انضمام إلى القناة الرسمية", url=REQUIRED_CHANNEL_URL),
+        types.InlineKeyboardButton("✅ تحقق من الاشتراك في الاثنين", callback_data=callback_data)
     )
     return markup
 
-def send_force_join_message(chat_id):
+def send_force_join_message(chat_id, section=None):
     text = (
-        "⚠️ <b>عذراً عزيزي، يجب عليك أولاً الانضمام إلى جروب المتجر الرسمي لتتمكن من استخدام البوت والاستفادة من خدماتنا!</b>\n\n"
-        "👇 انضم الآن ثم اضغط على زر التحقق بالأسفل:"
+        "⚠️ <b>لاستخدام البوت، انضم إلى مجموعة المتجر وقناته الرسمية.</b>\n\n"
+        "👇 بعد الانضمام إلى الاثنين، اضغط على زر التحقق."
     )
-    bot.send_message(chat_id, text, reply_markup=get_force_join_markup(), disable_web_page_preview=True)
+    bot.send_message(chat_id, text, reply_markup=get_force_join_markup(section), disable_web_page_preview=True)
 
 # ================= Wallet & Cashback Helpers =================
 def get_user_wallet_balance(user_id):
@@ -765,12 +803,12 @@ def get_main_menu_keyboard(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     browse_btn = types.KeyboardButton("🛍 تصفح المنتجات")
     orders_btn = types.KeyboardButton("📦 سجل مشترياتي")
-    wallet_btn = types.KeyboardButton("💰 محفظتي")
+    wallet_btn = reply_button("💰 محفظتي", "success")
     account_btn = types.KeyboardButton("👤 بيانات حسابي / ID")
-    referrals_btn = types.KeyboardButton("🎁 الإحالات والدعوات")
-    rewards_btn = types.KeyboardButton("🏆 المكافآت والتفعيل بالدعوات")
-    api_btn = types.KeyboardButton("🔑 إدارة API")
-    support_btn = types.KeyboardButton("💬 الدعم الفني")
+    referrals_btn = reply_button("🎁 الإحالات والدعوات", "success")
+    rewards_btn = reply_button("🏆 المكافآت والتفعيل بالدعوات", "success")
+    api_btn = reply_button("🔑 إدارة API", "success")
+    support_btn = reply_button("💬 الدعم الفني", "success")
     markup.add(browse_btn, orders_btn)
     markup.add(wallet_btn, account_btn)
     markup.add(referrals_btn, rewards_btn)
@@ -788,7 +826,7 @@ def build_products_inline_menu(user_id):
             btn_text = f"🟢 {prod['name']}"
         else:
             btn_text = f"🔴 {prod['name']} | (غير متوفر)"
-        markup.add(types.InlineKeyboardButton(btn_text, callback_data=f"prod_{prod_key}"))
+        markup.add(inline_button(btn_text, "primary" if is_avail else "danger", callback_data=f"prod_{prod_key}"))
     return markup
 
 def build_subcategories_or_packages_keyboard(prod_key, user_id, selected_subcat=None):
@@ -820,14 +858,14 @@ def build_subcategories_or_packages_keyboard(prod_key, user_id, selected_subcat=
             label = f"الأيام المتبقية ({days} يوم حتى {end_date})"
 
         if not pkg.get("available", True):
-            markup.add(types.InlineKeyboardButton(
-                f"🔴 {label} | (غير متوفر)",
+            markup.add(inline_button(
+                f"🔴 {label} | (غير متوفر)", "danger",
                 callback_data=f"pkg_unavailable_{prod_key}_{pkg['id']}"
             ))
             continue
         price_info = get_package_price_for_user(pkg, user_id)
         btn_text = f"🟢 {label} | {price_info['unit_price']}"
-        markup.add(types.InlineKeyboardButton(btn_text, callback_data=f"pkg_{prod_key}_{pkg['id']}"))
+        markup.add(inline_button(btn_text, "primary", callback_data=f"pkg_{prod_key}_{pkg['id']}"))
 
     if selected_subcat:
         markup.add(types.InlineKeyboardButton("🔙 رجوع لاختيار الباقة الرئيسية", callback_data=f"prod_{prod_key}"))
@@ -969,9 +1007,29 @@ def start_new_order(user_id, prod_key, pkg_id):
     return state
 
 # ================= Bot Handlers =================
+def show_public_start_section(chat_id, user_id, section):
+    if _ext is None or _ext.telegram_ui is None:
+        bot.send_message(chat_id, "⚠️ هذا القسم غير متاح مؤقتاً. حاول مرة أخرى لاحقاً.")
+    elif section == "referrals":
+        _ext.telegram_ui.show_customer_referrals(chat_id, user_id)
+    else:
+        _ext.telegram_ui.show_customer_rewards(chat_id, user_id)
+
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     user_id = message.from_user.id
+    parts = (message.text or "").strip().split(maxsplit=1)
+    payload = parts[1] if len(parts) == 2 else ""
+    if payload in PUBLIC_START_SECTIONS:
+        if message.chat.type != "private":
+            bot.reply_to(message, "افتح محادثة البوت الخاصة لاستخدام هذا الرابط.")
+            return
+        track_user_activity(message.from_user)
+        if require_subscription(user_id, message.chat.id, section=payload):
+            verify_pending_referral(user_id)
+            show_public_start_section(message.chat.id, user_id, payload)
+        return
+
     preexisting = False
     if _ext is not None:
         try:
@@ -979,25 +1037,24 @@ def handle_start(message):
         except Exception:
             preexisting = False
     track_user_activity(message.from_user)
-
-    # Referral deep-link attribution (/start ref_<CODE>)
-    msg_text = (message.text or "").strip()
-    parts = msg_text.split(maxsplit=1)
-    if _ext is not None and len(parts) == 2 and parts[1].lower().startswith("ref_"):
+    subscription = is_user_subscribed(user_id)
+    if _ext is not None and payload.lower().startswith("ref_"):
         try:
-            joined = is_user_subscribed(user_id)
             _ext.referrals.register_referral_start(
                 referred_user_id=user_id,
-                ref_code=parts[1],
+                ref_code=payload,
                 is_existing_user=preexisting,
-                is_group_verified=joined,
+                is_group_verified=subscription is True,
             )
         except Exception as ref_err:
             print(f"Referral attribution error: {ref_err}")
-
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
+    if subscription is False:
         send_force_join_message(message.chat.id)
         return
+    if subscription is None:
+        bot.send_message(message.chat.id, SUBSCRIPTION_CHECK_UNAVAILABLE, reply_markup=get_force_join_markup())
+        return
+    verify_pending_referral(user_id)
     name = message.from_user.first_name or "عزيزنا العميل"
     role = get_user_role(user_id)
     
@@ -1025,8 +1082,7 @@ def handle_start(message):
 @bot.message_handler(func=lambda msg: msg.text == "🛍 تصفح المنتجات")
 def handle_browse_products(message):
     user_id = message.from_user.id
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
-        send_force_join_message(message.chat.id)
+    if not require_subscription(user_id, message.chat.id):
         return
     role = get_user_role(user_id)
     
@@ -1050,8 +1106,7 @@ def handle_browse_products(message):
 @bot.message_handler(func=lambda msg: msg.text == "💬 الدعم الفني")
 def handle_support(message):
     user_id = message.from_user.id
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
-        send_force_join_message(message.chat.id)
+    if not require_subscription(user_id, message.chat.id):
         return
     try:
         support_text = (
@@ -1183,8 +1238,7 @@ def format_user_account_info(user_id, first_name=None, last_name=None, username=
 def handle_account_info_command(message):
     user_id = message.from_user.id
     track_user_activity(message.from_user)
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
-        send_force_join_message(message.chat.id)
+    if not require_subscription(user_id, message.chat.id):
         return
     text, markup = format_user_account_info(
         user_id,
@@ -1210,8 +1264,7 @@ def handle_my_account_info_callback(call):
 @bot.message_handler(func=lambda msg: msg.text in ("💰 محفظتي", "/wallet", "محفظتي"))
 def handle_my_wallet(message):
     user_id = message.from_user.id
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
-        send_force_join_message(message.chat.id)
+    if not require_subscription(user_id, message.chat.id):
         return
     name = message.from_user.first_name or "العميل"
     text, markup = format_wallet_display(user_id, name)
@@ -1229,8 +1282,7 @@ def handle_refresh_wallet(call):
 @bot.message_handler(func=lambda msg: msg.text == "📦 سجل مشترياتي")
 def handle_my_orders(message):
     user_id = message.from_user.id
-    if not is_admin(user_id) and not is_user_subscribed(user_id):
-        send_force_join_message(message.chat.id)
+    if not require_subscription(user_id, message.chat.id):
         return
     with database_connection() as conn:
         orders = conn.execute("""
@@ -1269,21 +1321,25 @@ def handle_my_orders(message):
 
 
 # ================= Callback Query: Check Group Subscription =================
-@bot.callback_query_handler(func=lambda c: c.data == "check_join")
+@bot.callback_query_handler(func=lambda c: c.data == "check_join" or c.data in PUBLIC_JOIN_CALLBACKS)
 def handle_check_join_callback(call):
+    section = PUBLIC_JOIN_CALLBACKS.get(call.data)
+    if section and (call.message is None or call.message.chat.type != "private"):
+        bot.answer_callback_query(call.id, "افتح محادثة البوت الخاصة لاستخدام هذا الرابط.", show_alert=True)
+        return
     user_id = call.from_user.id
     track_user_activity(call.from_user)
-    if is_user_subscribed(user_id):
-        if _ext is not None:
-            try:
-                _ext.referrals.mark_user_group_verified(user_id)
-            except Exception:
-                pass
-        bot.answer_callback_query(call.id, "✅ تم التحقق بنجاح، مرحباً بك في المتجر!", show_alert=False)
+    subscription = is_user_subscribed(user_id)
+    if subscription is True:
+        verify_pending_referral(user_id)
+        bot.answer_callback_query(call.id, "✅ تم التحقق من اشتراكك في المجموعة والقناة.", show_alert=False)
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
         except Exception:
             pass
+        if section:
+            show_public_start_section(call.message.chat.id, user_id, section)
+            return
         role = get_user_role(user_id)
         role_note = ""
         if role == "reseller":
@@ -1300,8 +1356,15 @@ def handle_check_join_callback(call):
             "اختر ما تريد من القائمة بالأسفل:"
         )
         bot.send_message(call.message.chat.id, welcome_text, reply_markup=get_main_menu_keyboard(user_id))
+    elif subscription is False:
+        bot.answer_callback_query(call.id, "❌ يجب الانضمام إلى مجموعة المتجر وقناته معاً.", show_alert=True)
+        if call.message:
+            try:
+                bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=get_force_join_markup(section))
+            except telebot.apihelper.ApiException:
+                pass
     else:
-        bot.answer_callback_query(call.id, "❌ لم تقم بالانضمام بعد! يرجى الانضمام للجروب أولاً", show_alert=True)
+        bot.answer_callback_query(call.id, SUBSCRIPTION_CHECK_UNAVAILABLE, show_alert=True)
 
 # ================= Inline Callbacks: Product & Package Browsing =================
 @bot.callback_query_handler(func=lambda c: c.data == "back_to_products")
@@ -1840,6 +1903,8 @@ def show_payment_instructions(user_id, state, chat_id):
 @bot.message_handler(content_types=["photo"])
 def handle_receipt_photo(message):
     user_id = message.from_user.id
+    if not require_subscription(user_id, message.chat.id):
+        return
 
     # Admin broadcast photo
     admin_state = admin_action_states.get(user_id)
@@ -1968,26 +2033,20 @@ def handle_text_messages(message):
         handle_my_wallet(message)
         return
 
+    if not require_subscription(user_id, message.chat.id):
+        return
+
     if text in ("🎁 الإحالات والدعوات", "الإحالات والدعوات", "/referrals"):
-        if not is_admin(user_id) and not is_user_subscribed(user_id):
-            send_force_join_message(message.chat.id)
-            return
         if _ext is not None and _ext.telegram_ui is not None:
             _ext.telegram_ui.show_customer_referrals(message.chat.id, user_id)
         return
 
     if text in ("🏆 المكافآت والتفعيل بالدعوات", "المكافآت والتفعيل بالدعوات", "/rewards"):
-        if not is_admin(user_id) and not is_user_subscribed(user_id):
-            send_force_join_message(message.chat.id)
-            return
         if _ext is not None and _ext.telegram_ui is not None:
             _ext.telegram_ui.show_customer_rewards(message.chat.id, user_id)
         return
 
     if text in ("🔑 إدارة API", "إدارة API", "/api"):
-        if not is_admin(user_id) and not is_user_subscribed(user_id):
-            send_force_join_message(message.chat.id)
-            return
         if _ext is not None and _ext.telegram_ui is not None:
             _ext.telegram_ui.show_customer_api_menu(message.chat.id, user_id)
         return
