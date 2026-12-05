@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import datetime
+import html
 import json
+import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .messages import BotMessages
 from .security import (
     EncryptionNotConfiguredError,
     decrypt_secret,
@@ -26,6 +31,9 @@ from .supplier_adapters import (
 )
 
 
+DEFAULT_MAPPING_MIN_PROFIT = 50.0
+
+
 class FulfillmentEngine:
     """Coordinates supplier CRUD, product mappings, order fulfillment, and reconciliation."""
 
@@ -37,13 +45,16 @@ class FulfillmentEngine:
         send_message_fn: Optional[Callable[..., Any]] = None,
         get_admin_ids_fn: Optional[Callable[[], List[int]]] = None,
         central_wallet: Any = None,
+        delivery_send_fn: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> None:
         self.storage = storage
+        self.messages = BotMessages(storage)
         self.get_store_data_fn = get_store_data_fn or (lambda: {})
         self.parse_price_fn = parse_price_fn
         self.send_message_fn = send_message_fn
         self.get_admin_ids_fn = get_admin_ids_fn or (lambda: [])
         self.central_wallet = central_wallet
+        self.delivery_send_fn = delivery_send_fn
 
     # ------------------------------------------------------------------
     # Admin Notification & Webhook Helpers
@@ -57,23 +68,147 @@ class FulfillmentEngine:
             except Exception:
                 pass
 
-    def _notify_customer_delivery(self, order: Dict[str, Any], delivery_text: str) -> None:
-        if not self.send_message_fn or not order.get("customer_user_id"):
-            return
-        msg = (
-            "🎉 <b>تم تنفيذ وتجهيز طلبك بنجاح!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            f"🔢 <b>رقم الطلب:</b> <code>#{order['order_ref']}</code>\n"
-            f"🛍 <b>المنتج:</b> {order.get('product_name') or order['local_product_key']} "
-            f"({order.get('package_name') or order['local_package_id']})\n\n"
-            f"📦 <b>بيانات التسليم والتفعيل:</b>\n<code>{delivery_text}</code>\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            "❤️ شكراً لتعاملك مع GoPro Store!"
+    @staticmethod
+    def _delivery_text(value: Any) -> str:
+        if not value:
+            return ""
+        if isinstance(value, str):
+            text = value.strip()
+        elif isinstance(value, (dict, list)):
+            if isinstance(value, dict) and set(value) == {"result"}:
+                return FulfillmentEngine._delivery_text(value["result"])
+            text = json.dumps(value, ensure_ascii=False)
+        else:
+            return ""
+        # A delivery may contain a supplied credential. Block requests for the
+        # recipient's own secrets and payloads containing administrative keys.
+        if re.search(
+            r'(?is)(?:request|send|share|enter|provide|أرسل|ارسل|أدخل|ادخل|شارك)'
+            r'.{0,60}(?:password|2fa|otp|verification code|كلمة المرور|رمز التحقق|كود التحقق)'
+            r'|"(?:api[_ -]?key|access[_ -]?token|bot[_ -]?token|2fa[_ -]?key|otp[_ -]?secret)"\s*:',
+            text,
+        ):
+            return ""
+        return text if len(text) <= 3200 else ""
+
+    def send_customer_delivery(self, order_id: int, *, allow_retry: bool = False) -> Dict[str, Any]:
+        """Send stored data to the recorded Telegram buyer without calling a supplier."""
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT * FROM api_orders WHERE id = ?", (order_id,)).fetchone()
+            eligible = {"delivery_ready", "delivery_failed"} if allow_retry else {"delivery_ready"}
+            if not row or row["source"] != "telegram" or row["order_status"] not in eligible:
+                return {"ok": False, "message": "لا توجد رسالة تسليم قابلة للإرسال لهذا الطلب."}
+            order = dict(row)
+            delivery_text = self._delivery_text(json.loads(order["delivery_payload_json"]))
+            expected_user = int(order["customer_user_id"] or 0)
+            if not delivery_text or expected_user <= 0 or not self.delivery_send_fn:
+                return {"ok": False, "message": "بيانات التسليم أو جهة الإرسال غير متاحة."}
+            conn.execute(
+                "UPDATE api_orders SET order_status = 'delivery_sending', updated_at = ? WHERE id = ?",
+                (utc_now_iso(), order_id),
+            )
+        esc = html.escape
+        message = (
+            "🎉 <b>مبروك! تم تجهيز طلبك بنجاح.</b>\n"
+            f"🔢 <b>رقم الطلب:</b> <code>#{esc(order['order_ref'])}</code>\n"
+            f"🛍 <b>المنتج:</b> {esc(order['product_name'] or order['local_product_key'])}\n"
+            f"📦 <b>الباقة:</b> {esc(order['package_name'] or order['local_package_id'])}\n\n"
+            f"📦 <b>بيانات التسليم:</b>\n<code>{esc(delivery_text)}</code>\n\n"
+            "احتفظ ببيانات التفعيل لنفسك. "
+            + self.messages.render("thanks", "شكراً لتعاملك مع GoPro Store!")
+        )
+        message = self.messages.render(
+            "delivered", message, order_ref=order["order_ref"],
+            product_name=order["product_name"] or order["local_product_key"],
+            package_name=order["package_name"] or order["local_package_id"],
+            price=order["selling_price"], delivery_data=delivery_text,
         )
         try:
-            self.send_message_fn(int(order["customer_user_id"]), msg)
+            result = self.delivery_send_fn(expected_user, message)
         except Exception:
-            pass
+            result = None
+        status = "completed" if result is True else ("delivery_failed" if result is False else "delivery_uncertain")
+        error = {
+            "completed": "",
+            "delivery_failed": "رفض Telegram رسالة التسليم. يمكن إعادة الإرسال دون شراء.",
+            "delivery_uncertain": "نتيجة إرسال Telegram غير مؤكدة. راجع المحادثة قبل أي تدخل.",
+        }[status]
+        now = utc_now_iso()
+        with self.storage.connection() as conn:
+            conn.execute(
+                """
+                UPDATE api_orders SET order_status = ?, sanitized_error = ?, updated_at = ?,
+                    completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END
+                WHERE id = ? AND order_status = 'delivery_sending'
+                """,
+                (status, error, now, status, now, order_id),
+            )
+        if error:
+            self._notify_admins(f"⚠️ تسليم الطلب <code>#{esc(order['order_ref'])}</code>\n{error}")
+        return {"ok": result is True, "status": status, "message": error or "تم تسليم الطلب للعميل."}
+
+    def _complete_supplier_order(
+        self, order: Dict[str, Any], attempt_id: int, supplier: Dict[str, Any],
+        mapping_id: int, external_id: str, cost: float, delivery: Any, *,
+        from_creation: bool = False,
+    ) -> Dict[str, Any]:
+        order_id = order["id"]
+        telegram = order["source"] == "telegram"
+        if telegram and not self._delivery_text(delivery):
+            delivery = None
+        payload = json.dumps(delivery if isinstance(delivery, dict) else {"result": delivery}, ensure_ascii=False)
+        status = ("delivery_ready" if delivery else "awaiting_delivery") if telegram else "completed"
+        error = "المورد أكد التنفيذ، لكن بيانات التسليم غير متاحة أو غير آمنة." if status == "awaiting_delivery" else ""
+        now = utc_now_iso()
+        margin = float(order["selling_price"]) - cost - float(order.get("fees") or 0.0)
+        with self.storage.immediate_transaction() as conn:
+            current = conn.execute(
+                "SELECT order_status, fulfillment_status FROM api_orders WHERE id = ?", (order_id,),
+            ).fetchone()
+            expected = ("supplier_dispatching",) if from_creation else ("processing", "supplier_outcome_unknown", "awaiting_delivery")
+            if current["order_status"] not in expected:
+                return {"ok": True, "status": current["order_status"], "message": "سبق تسجيل نتيجة هذا الطلب."}
+            latest = conn.execute(
+                "SELECT id FROM fulfillment_attempts WHERE order_id = ? ORDER BY id DESC LIMIT 1", (order_id,),
+            ).fetchone()
+            if not latest or latest["id"] != attempt_id:
+                return {"ok": False, "status": current["order_status"], "message": "تغيرت محاولة التنفيذ أثناء التسوية."}
+            first_completion = current["fulfillment_status"] != "completed"
+            if not first_completion and status == "awaiting_delivery":
+                conn.execute("UPDATE api_orders SET updated_at = ? WHERE id = ?", (now, order_id))
+                return {"ok": True, "status": status, "message": error}
+            conn.execute(
+                """
+                UPDATE fulfillment_attempts SET status = 'completed', external_order_id = ?, supplier_cost = ?,
+                    response_summary_json = ?, updated_at = ? WHERE id = ?
+                """,
+                (external_id, cost, json.dumps({"delivery_available": bool(delivery)}), now, attempt_id),
+            )
+            conn.execute(
+                """
+                UPDATE api_orders SET supplier_id = ?, mapping_id = ?, external_order_id = ?, supplier_cost = ?,
+                    gross_margin = ?, fulfillment_status = 'completed', order_status = ?, delivery_payload_json = ?,
+                    sanitized_error = ?, updated_at = ?, completed_at = ?
+                WHERE id = ?
+                """,
+                (supplier["id"], mapping_id, external_id, cost, margin, status, payload,
+                 error, now, now if status == "completed" else "", order_id),
+            )
+        if first_completion and self.central_wallet is not None:
+            self.central_wallet.record_supplier_spend(
+                supplier_id=int(supplier["id"]), order_ref=order["order_ref"], cost=cost,
+                funding_mode=(supplier.get("funding_mode") or "prepaid_balance").lower(),
+                idempotency_key=f"spend-{order['order_ref']}",
+            )
+        if status == "delivery_ready":
+            result = self.send_customer_delivery(order_id)
+            return {**result, "external_order_id": external_id, "supplier_id": supplier["id"]}
+        if status == "awaiting_delivery":
+            self._notify_admins(f"⚠️ الطلب <code>#{html.escape(order['order_ref'])}</code>\n{error}")
+        else:
+            self.dispatch_client_webhook(order_id, "order.completed")
+        return {"ok": True, "status": status, "external_order_id": external_id,
+                "supplier_id": supplier["id"], "delivery": delivery, "message": error or "تمت تسوية الطلب."}
 
     def dispatch_client_webhook(self, order_id: int, event_type: str) -> None:
         """Send signed webhook notification if the order belongs to an API client."""
@@ -537,7 +672,7 @@ class FulfillmentEngine:
         supplier_cost: float = 0.0,
         supplier_currency: str = "EGP",
         max_acceptable_cost: Optional[float] = None,
-        min_profit: Optional[float] = None,
+        min_profit: Optional[float] = DEFAULT_MAPPING_MIN_PROFIT,
         selection_strategy: str = "priority",
         pause_on_cost_breach: bool = True,
         notes: str = "",
@@ -829,23 +964,22 @@ class FulfillmentEngine:
         now = utc_now_iso()
         order_status = "payment_confirmed" if payment_status == "payment_confirmed" else "awaiting_payment"
         fulfillment_status = "fulfillment_pending"
-        with self.storage.connection() as conn:
-            existing = None
+        with self.storage.immediate_transaction() as conn:
             if legacy_request_id is not None:
                 existing = conn.execute(
-                    "SELECT id FROM api_orders WHERE legacy_request_id = ?",
+                    "SELECT id FROM api_orders WHERE legacy_request_id = ? ORDER BY id LIMIT 1",
                     (legacy_request_id,),
                 ).fetchone()
-            if existing:
-                conn.execute(
-                    """
-                    UPDATE api_orders
-                    SET payment_status = ?, order_status = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (payment_status, order_status, now, existing["id"]),
-                )
-                return int(existing["id"])
+                if existing:
+                    if payment_status == "payment_confirmed":
+                        conn.execute(
+                            """
+                            UPDATE api_orders SET payment_status = ?, order_status = ?, updated_at = ?
+                            WHERE id = ? AND order_status = 'awaiting_payment'
+                            """,
+                            (payment_status, order_status, now, existing["id"]),
+                        )
+                    return int(existing["id"])
 
             cursor = conn.execute(
                 """
@@ -929,37 +1063,61 @@ class FulfillmentEngine:
         return [dict(r) for r in rows]
 
     def fulfill_order(self, order_id: int, *, manual_mapping_id: Optional[int] = None) -> Dict[str, Any]:
-        """Execute fulfillment for a payment-confirmed order with strict anti-duplicate safety."""
-        order = self.get_order(order_id)
-        if not order:
-            return {"ok": False, "status": "not_found", "message": "الطلب غير موجود."}
-
-        if order["payment_status"] != "payment_confirmed":
-            return {"ok": False, "status": "unpaid", "message": "لا يمكن التنفيذ قبل تأكيد الدفع."}
-
-        if order["order_status"] in ("completed", "cancelled", "refunded"):
-            return {"ok": True, "status": order["order_status"], "message": "الطلب منتهٍ بالفعل."}
-
-        if order["order_status"] == "supplier_outcome_unknown":
-            return {
-                "ok": False,
-                "status": "supplier_outcome_unknown",
-                "message": "الطلب في حالة انتظار تسوية نتيجة المورد السابق؛ ممنوع إعادة الشراء التلقائي.",
-            }
-
-        # Check if there is already an unresolved timeout_unknown attempt
-        with self.storage.connection() as conn:
-            unknown_attempt = conn.execute(
-                "SELECT id FROM fulfillment_attempts WHERE order_id = ? AND status = 'timeout_unknown'",
-                (order_id,),
+        """Reserve a payment-confirmed order before any supplier or funding call."""
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT * FROM api_orders WHERE id = ?", (order_id,)).fetchone()
+            if not row:
+                return {"ok": False, "status": "not_found", "message": "الطلب غير موجود."}
+            order = dict(row)
+            status = order["order_status"]
+            if order["payment_status"] != "payment_confirmed":
+                return {"ok": False, "status": "unpaid", "message": "لا يمكن التنفيذ قبل تأكيد الدفع."}
+            if order["fulfillment_status"] == "completed" or status not in (
+                "payment_confirmed", "failed", "requires_admin_attention",
+            ):
+                return {"ok": False, "status": status, "message": "حالة الطلب لا تسمح بشراء جديد."}
+            unresolved = conn.execute(
+                """
+                SELECT 1 FROM fulfillment_attempts WHERE order_id = ?
+                AND status IN ('dispatching', 'processing', 'timeout_unknown', 'completed')
+                """, (order_id,),
             ).fetchone()
-        if unknown_attempt:
-            return {
-                "ok": False,
-                "status": "supplier_outcome_unknown",
-                "message": "يوجد محاولة سابقة غير مؤكدة النتيجة لهذا الطلب.",
-            }
+            if unresolved:
+                return {"ok": False, "status": status, "message": "يوجد تنفيذ سابق؛ يلزم التحقق قبل أي شراء."}
+            conn.execute(
+                "UPDATE api_orders SET order_status = 'supplier_dispatching', updated_at = ? WHERE id = ?",
+                (utc_now_iso(), order_id),
+            )
+        try:
+            return self._fulfill_reserved_order(order, manual_mapping_id)
+        except Exception:
+            now = utc_now_iso()
+            error = "تعذّر تأكيد نتيجة محاولة التنفيذ. افحص حالة الطلب قبل أي شراء."
+            with self.storage.immediate_transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE api_orders SET order_status = 'supplier_outcome_unknown',
+                        fulfillment_status = 'supplier_outcome_unknown', sanitized_error = ?, updated_at = ?
+                    WHERE id = ? AND (
+                        order_status = 'supplier_dispatching' OR
+                        (order_status = 'processing' AND EXISTS (
+                            SELECT 1 FROM fulfillment_attempts WHERE order_id = ? AND status = 'dispatching'
+                        ))
+                    )
+                    """, (error, now, order_id, order_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE fulfillment_attempts SET status = 'timeout_unknown', sanitized_error = ?, updated_at = ?
+                    WHERE order_id = ? AND status = 'dispatching'
+                    """, (error, now, order_id),
+                )
+            self._notify_admins(f"⚠️ الطلب <code>#{html.escape(order['order_ref'])}</code>\n{error}")
+            current = self.get_order(order_id)
+            return {"ok": False, "status": current["order_status"], "message": error}
 
+    def _fulfill_reserved_order(self, order: Dict[str, Any], manual_mapping_id: Optional[int]) -> Dict[str, Any]:
+        order_id = order["id"]
         candidates = self.list_mappings(
             local_product_key=order["local_product_key"],
             local_package_id=order["local_package_id"],
@@ -1019,7 +1177,7 @@ class FulfillmentEngine:
             return {"ok": False, "status": "requires_admin_attention", "message": "يتطلب اختيار المورد يدوياً."}
 
         qty = max(1, int(order.get("quantity") or 1))
-        unit_selling = float(order.get("selling_price") or 0.0) / qty
+        unit_selling = (float(order.get("selling_price") or 0.0) - float(order.get("fees") or 0.0)) / qty
         custom_fields = json.loads(order.get("custom_fields_json") or "{}")
 
         # Track already confirmed-failed suppliers for this order if retrying
@@ -1106,29 +1264,38 @@ class FulfillmentEngine:
             if supplier.get("payment_model") == "prepaid_wallet" and adapter.get_capabilities().get("balance"):
                 try:
                     bal_res = adapter.get_balance()
-                    if bal_res.get("supported") and bal_res.get("balance") is not None:
-                        cur_bal = float(bal_res["balance"])
-                        if cur_bal < needed:
-                            if funding_mode == "auto_topup" and self.central_wallet is not None:
-                                topup_amt = max(needed - cur_bal, float(supplier.get("min_balance_trigger") or 0.0))
-                                top_ok, top_msg = self.central_wallet.execute_auto_topup(
-                                    supplier,
-                                    topup_amt,
-                                    idempotency_key=f"autotopup-{order['order_ref']}-sup-{supplier['id']}",
-                                )
-                                if not top_ok:
-                                    last_failure_reason = top_msg
-                                    continue
-                            else:
-                                last_failure_reason = f"رصيد المورد {supplier['name']} غير كافٍ ({cur_bal} < {needed})."
-                                continue
+                    cur_bal = float(bal_res["balance"]) if bal_res.get("supported") and bal_res.get("balance") is not None else None
                 except Exception:
-                    pass
+                    cur_bal = None
+
+                if cur_bal is not None and cur_bal < needed:
+                    if funding_mode != "auto_topup" or self.central_wallet is None:
+                        last_failure_reason = f"رصيد المورد {supplier['name']} غير كافٍ ({cur_bal} < {needed})."
+                        continue
+                    topup_amt = max(needed - cur_bal, float(supplier.get("min_balance_trigger") or 0.0))
+                    top_ok, top_msg = self.central_wallet.execute_auto_topup(
+                        supplier, topup_amt, idempotency_key=f"autotopup-{order['order_ref']}-sup-{supplier['id']}",
+                    )
+                    if not top_ok:
+                        with self.storage.connection() as conn:
+                            conn.execute(
+                                """
+                                UPDATE api_orders SET order_status = 'supplier_outcome_unknown',
+                                    fulfillment_status = 'supplier_outcome_unknown', sanitized_error = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                ("يلزم مراجعة نتيجة شحن المورد قبل التنفيذ.", utc_now_iso(), order_id),
+                            )
+                        self._notify_admins(
+                            f"⚠️ راجع شحن المورد للطلب <code>#{html.escape(order['order_ref'])}</code> قبل التنفيذ."
+                        )
+                        return {"ok": False, "status": "supplier_outcome_unknown", "message": top_msg}
 
             attempt_counter += 1
             attempt_idem = f"{order['order_ref']}-att-{attempt_counter}-sup-{supplier['id']}"
             attempt_ctx = {
                 "order_ref": order["order_ref"],
+                "telegram_delivery": order["source"] == "telegram",
                 "idempotency_key": attempt_idem,
                 "selector_type": mapping["selector_type"],
                 "selector_value": mapping["external_selector_value"],
@@ -1168,7 +1335,7 @@ class FulfillmentEngine:
                 conn.execute(
                     """
                     UPDATE api_orders
-                    SET fulfillment_status = 'processing', order_status = 'processing',
+                    SET fulfillment_status = 'processing',
                         supplier_id = ?, mapping_id = ?, updated_at = ?
                     WHERE id = ?
                     """,
@@ -1179,7 +1346,7 @@ class FulfillmentEngine:
                 res = adapter.create_order(attempt_ctx)
             except SupplierAPIError as exc:
                 safe_err = redact_secrets(str(exc))
-                if exc.ambiguous_timeout:
+                if exc.ambiguous_timeout or not exc.confirmed_not_executed:
                     with self.storage.connection() as conn:
                         conn.execute(
                             """
@@ -1228,54 +1395,11 @@ class FulfillmentEngine:
             ext_id = res.get("external_order_id") or ""
             total_cost = float(res["cost"]) if res.get("cost") is not None else (unit_cost * qty)
             margin = float(order["selling_price"]) - total_cost - float(order.get("fees") or 0.0)
-            delivery_obj = res.get("delivery")
-            delivery_json = json.dumps({"result": delivery_obj} if not isinstance(delivery_obj, dict) else delivery_obj, ensure_ascii=False)
-
             if res.get("status") == "completed":
-                now = utc_now_iso()
-                with self.storage.connection() as conn:
-                    conn.execute(
-                        """
-                        UPDATE fulfillment_attempts
-                        SET status = 'completed', external_order_id = ?, supplier_cost = ?,
-                            response_summary_json = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (ext_id, total_cost, delivery_json[:1000], now, attempt_id),
-                    )
-                    conn.execute(
-                        """
-                        UPDATE api_orders
-                        SET fulfillment_status = 'completed', order_status = 'completed',
-                            supplier_id = ?, mapping_id = ?, external_order_id = ?,
-                            supplier_cost = ?, gross_margin = ?, delivery_payload_json = ?,
-                            sanitized_error = '', updated_at = ?, completed_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            supplier["id"], mapping["id"], ext_id,
-                            total_cost, margin, delivery_json, now, now, order_id,
-                        ),
-                    )
-                if order["source"] == "telegram" and delivery_obj:
-                    delivery_text = json.dumps(delivery_obj, ensure_ascii=False) if isinstance(delivery_obj, dict) else str(delivery_obj)
-                    self._notify_customer_delivery(order, delivery_text)
-                if self.central_wallet is not None:
-                    self.central_wallet.record_supplier_spend(
-                        supplier_id=int(supplier["id"]),
-                        order_ref=order["order_ref"],
-                        cost=total_cost,
-                        funding_mode=(supplier.get("funding_mode") or "prepaid_balance").lower(),
-                        idempotency_key=f"spend-{order['order_ref']}",
-                    )
-                self.dispatch_client_webhook(order_id, "order.completed")
-                return {
-                    "ok": True,
-                    "status": "completed",
-                    "external_order_id": ext_id,
-                    "supplier_id": supplier["id"],
-                    "delivery": delivery_obj,
-                }
+                return self._complete_supplier_order(
+                    order, attempt_id, supplier, mapping["id"], ext_id, total_cost, res.get("delivery"),
+                    from_creation=True,
+                )
 
             # Async processing by supplier
             now = utc_now_iso()
@@ -1328,7 +1452,9 @@ class FulfillmentEngine:
         order = self.get_order(order_id)
         if not order:
             return {"ok": False, "message": "الطلب غير موجود."}
-        if order["order_status"] not in ("processing", "supplier_outcome_unknown"):
+        if order["order_status"] == "supplier_dispatching":
+            return {"ok": False, "status": order["order_status"], "message": "إرسال الطلب للمورد ما زال جارياً."}
+        if order["order_status"] not in ("processing", "supplier_outcome_unknown", "awaiting_delivery"):
             return {"ok": True, "status": order["order_status"], "message": "الطلب لا يحتاج تسوية."}
 
         with self.storage.connection() as conn:
@@ -1338,6 +1464,8 @@ class FulfillmentEngine:
             ).fetchone()
         if not attempt:
             return {"ok": False, "message": "لا توجد محاولة تنفيذ مرتبطة بالطلب."}
+        if attempt["status"] == "dispatching":
+            return {"ok": False, "status": order["order_status"], "message": "إرسال الطلب ما زال جارياً؛ راجع المورد إذا استمر."}
 
         supplier = self.get_supplier(attempt["supplier_id"])
         if not supplier:
@@ -1346,7 +1474,10 @@ class FulfillmentEngine:
         lookup_id = attempt["external_order_id"] or attempt["idempotency_key"]
         try:
             adapter = get_adapter_for_supplier(supplier, decrypt_secret)
-            res = adapter.get_order_status(lookup_id, extra_context={"idempotency_key": attempt["idempotency_key"]})
+            res = adapter.get_order_status(lookup_id, extra_context={
+                "idempotency_key": attempt["idempotency_key"],
+                "telegram_delivery": order["source"] == "telegram",
+            })
         except (UnsupportedSupplierProtocolError, SupplierAPIError, EncryptionNotConfiguredError, ValueError) as exc:
             with self.storage.connection() as conn:
                 conn.execute(
@@ -1361,57 +1492,50 @@ class FulfillmentEngine:
         norm = res.get("status")
         now = utc_now_iso()
         if norm == "completed":
-            delivery_obj = res.get("delivery")
-            delivery_json = json.dumps({"result": delivery_obj} if not isinstance(delivery_obj, dict) else delivery_obj, ensure_ascii=False)
             total_cost = float(res["cost"]) if res.get("cost") is not None else float(attempt["supplier_cost"] or 0.0)
-            margin = float(order["selling_price"]) - total_cost - float(order.get("fees") or 0.0)
             ext_id = res.get("external_order_id") or attempt["external_order_id"] or ""
+            return self._complete_supplier_order(
+                order, attempt["id"], supplier, attempt["mapping_id"], ext_id, total_cost, res.get("delivery"),
+            )
+
+        if order["fulfillment_status"] == "completed":
+            # A later supplier response cannot reopen a completed purchase.
             with self.storage.connection() as conn:
-                conn.execute(
-                    "UPDATE fulfillment_attempts SET status = 'completed', external_order_id = ?, supplier_cost = ?, response_summary_json = ?, updated_at = ? WHERE id = ?",
-                    (ext_id, total_cost, delivery_json[:1000], now, attempt["id"]),
-                )
-                conn.execute(
-                    """
-                    UPDATE api_orders
-                    SET fulfillment_status = 'completed', order_status = 'completed',
-                        external_order_id = ?, supplier_cost = ?, gross_margin = ?,
-                        delivery_payload_json = ?, sanitized_error = '', updated_at = ?, completed_at = ?
-                    WHERE id = ?
-                    """,
-                    (ext_id, total_cost, margin, delivery_json, now, now, order_id),
-                )
-            if order["source"] == "telegram" and delivery_obj:
-                delivery_text = json.dumps(delivery_obj, ensure_ascii=False) if isinstance(delivery_obj, dict) else str(delivery_obj)
-                self._notify_customer_delivery(order, delivery_text)
-            if self.central_wallet is not None:
-                self.central_wallet.record_supplier_spend(
-                    supplier_id=int(supplier["id"]),
-                    order_ref=order["order_ref"],
-                    cost=total_cost,
-                    funding_mode=(supplier.get("funding_mode") or "prepaid_balance").lower(),
-                    idempotency_key=f"spend-{order['order_ref']}",
-                )
-            self.dispatch_client_webhook(order_id, "order.completed")
-            return {"ok": True, "status": "completed", "message": "تمت تسوية الطلب واكتمال التسليم."}
+                conn.execute("UPDATE api_orders SET updated_at = ? WHERE id = ?", (now, order_id))
+            return {"ok": False, "status": order["order_status"], "message": "بيانات التسليم لم تتوفر بعد."}
 
         if norm == "failed":
-            with self.storage.connection() as conn:
+            confirmed = res.get("confirmed_not_executed") is True
+            failure_note = (
+                "أكد المورد عدم تنفيذ الطلب؛ يمكن إعادة المحاولة بعد مراجعة الإدارة."
+                if confirmed else "أبلغ المورد بحالة فشل دون تأكيد عدم التنفيذ؛ الشراء الجديد موقوف."
+            )
+            with self.storage.immediate_transaction() as conn:
+                current = conn.execute("SELECT order_status FROM api_orders WHERE id = ?", (order_id,)).fetchone()
+                if current["order_status"] not in ("processing", "supplier_outcome_unknown"):
+                    return {"ok": False, "status": current["order_status"], "message": "تغيرت حالة الطلب أثناء التسوية."}
+                latest = conn.execute(
+                    "SELECT id FROM fulfillment_attempts WHERE order_id = ? ORDER BY id DESC LIMIT 1", (order_id,),
+                ).fetchone()
+                if latest["id"] != attempt["id"]:
+                    return {"ok": False, "status": current["order_status"], "message": "تغيرت محاولة التنفيذ أثناء التسوية."}
                 conn.execute(
-                    "UPDATE fulfillment_attempts SET status = 'confirmed_failed', confirmed_not_executed = 1, updated_at = ? WHERE id = ?",
-                    (now, attempt["id"]),
+                    "UPDATE fulfillment_attempts SET status = ?, confirmed_not_executed = ?, updated_at = ? WHERE id = ?",
+                    ("confirmed_failed" if confirmed else "timeout_unknown", int(confirmed), now, attempt["id"]),
                 )
                 conn.execute(
                     """
                     UPDATE api_orders
-                    SET fulfillment_status = 'failed', order_status = 'requires_admin_attention',
-                        sanitized_error = 'أكد المورد عدم تنفيذ الطلب؛ يمكن إعادة المحاولة بأمان.',
-                        reconcile_attempts = reconcile_attempts + 1, updated_at = ?
+                    SET fulfillment_status = ?, order_status = 'requires_admin_attention',
+                        sanitized_error = ?, reconcile_attempts = reconcile_attempts + 1, updated_at = ?
                     WHERE id = ?
                     """,
-                    (now, order_id),
+                    ("failed" if confirmed else "supplier_outcome_unknown", failure_note, now, order_id),
                 )
-            return {"ok": True, "status": "requires_admin_attention", "message": "أكد المورد فشل الطلب وعدم تنفيذه."}
+            self._notify_admins(
+                f"⚠️ أبلغ المورد بفشل الطلب <code>#{html.escape(order['order_ref'])}</code>. راجع الطلب من لوحة الإدارة."
+            )
+            return {"ok": confirmed, "status": "requires_admin_attention", "message": failure_note}
 
         with self.storage.connection() as conn:
             conn.execute(
@@ -1424,21 +1548,28 @@ class FulfillmentEngine:
         order = self.get_order(order_id)
         if not order:
             return {"ok": False, "message": "الطلب غير موجود."}
+        status = "delivery_ready" if order["source"] == "telegram" else "completed"
+        if not self._delivery_text(delivery_text):
+            return {"ok": False, "message": "أرسل بيانات تسليم صالحة وآمنة."}
         now = utc_now_iso()
         payload = json.dumps({"result": delivery_text}, ensure_ascii=False)
-        with self.storage.connection() as conn:
-            conn.execute(
+        with self.storage.immediate_transaction() as conn:
+            updated = conn.execute(
                 """
                 UPDATE api_orders
-                SET fulfillment_status = 'completed', order_status = 'completed',
+                SET fulfillment_status = 'completed', order_status = ?,
                     delivery_payload_json = ?, sanitized_error = '', updated_at = ?, completed_at = ?
-                WHERE id = ?
+                WHERE id = ? AND order_status NOT IN
+                    ('completed', 'cancelled', 'refunded', 'delivery_sending', 'delivery_uncertain',
+                     'supplier_dispatching', 'processing', 'supplier_outcome_unknown')
                 """,
-                (payload, now, now, order_id),
+                (status, payload, now, now if status == "completed" else "", order_id),
             )
+            if not updated.rowcount:
+                return {"ok": False, "message": "حالة الطلب الحالية لا تسمح بالتسليم اليدوي."}
         self.storage.add_audit_log("admin", admin_id, "order_manual_delivery", "order", order_id)
-        if order["source"] == "telegram":
-            self._notify_customer_delivery(order, delivery_text)
+        if status == "delivery_ready":
+            return self.send_customer_delivery(order_id)
         self.dispatch_client_webhook(order_id, "order.completed")
         return {"ok": True, "message": "تم تسليم الطلب يدوياً وإغلاقه بنجاح."}
 
@@ -1449,6 +1580,8 @@ class FulfillmentEngine:
             if not row:
                 return {"ok": False, "message": "الطلب غير موجود."}
             order = dict(row)
+            if order["order_status"] in ("supplier_dispatching", "processing", "delivery_sending"):
+                return {"ok": False, "message": "يوجد إجراء جارٍ لهذا الطلب؛ انتظر نتيجته قبل الاسترداد."}
             if order["order_status"] == "refunded":
                 return {"ok": False, "message": "تم استرداد هذا الطلب مسبقاً."}
             if order["order_status"] == "supplier_outcome_unknown" and not force:
@@ -1492,31 +1625,52 @@ class BackgroundReconciler:
         self.engine = engine
         self.interval_seconds = max(10, int(interval_seconds))
         self._stop_event = threading.Event()
+        self._start_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(target=self._run_loop, name="GoProReconciler", daemon=True)
-        self._thread.start()
+        with self._start_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="GoProReconciler", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
 
     def run_once(self) -> None:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) -
+                  datetime.timedelta(seconds=self.interval_seconds)).isoformat(timespec="seconds")
         with self.engine.storage.connection() as conn:
             pending_rows = conn.execute(
                 """
-                SELECT id FROM api_orders
-                WHERE order_status IN ('processing', 'supplier_outcome_unknown')
-                ORDER BY id ASC LIMIT 25
-                """
+                SELECT id, order_status, updated_at FROM api_orders
+                WHERE order_status IN ('processing', 'supplier_outcome_unknown', 'awaiting_delivery', 'delivery_ready')
+                    AND updated_at <= ?
+                ORDER BY updated_at ASC, id ASC LIMIT 25
+                """,
+                (cutoff,),
             ).fetchall()
         for row in pending_rows:
+            if self._stop_event.is_set():
+                return
+            with self.engine.storage.immediate_transaction() as conn:
+                reserved = conn.execute(
+                    """
+                    UPDATE api_orders SET updated_at = ? WHERE id = ? AND updated_at = ? AND order_status = ?
+                    """,
+                    (utc_now_iso(), row["id"], row["updated_at"], row["order_status"]),
+                ).rowcount
+            if not reserved:
+                continue
             try:
-                self.engine.reconcile_order(int(row["id"]))
+                if row["order_status"] == "delivery_ready":
+                    self.engine.send_customer_delivery(int(row["id"]))
+                else:
+                    self.engine.reconcile_order(int(row["id"]))
             except Exception:
-                pass
+                logging.getLogger(__name__).warning("Unable to reconcile local order id %s.", row["id"])
 
         now_ts = time.time()
         for supplier in self.engine.list_suppliers(only_enabled=True, mask_secrets=False):
@@ -1529,7 +1683,6 @@ class BackgroundReconciler:
             should_refresh = True
             if snap and snap["fetched_at"]:
                 try:
-                    import datetime
                     last_dt = datetime.datetime.fromisoformat(snap["fetched_at"])
                     if (now_ts - last_dt.timestamp()) < refresh_secs:
                         should_refresh = False
@@ -1546,5 +1699,5 @@ class BackgroundReconciler:
             try:
                 self.run_once()
             except Exception:
-                pass
+                logging.getLogger(__name__).warning("Supplier reconciliation cycle could not complete.")
             self._stop_event.wait(self.interval_seconds)

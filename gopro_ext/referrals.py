@@ -5,10 +5,15 @@ from __future__ import annotations
 
 import datetime
 import html
+import json
+import logging
+import re
 import secrets
+from sqlite3 import Error as SQLiteError
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .fulfillment import FulfillmentEngine
+from .messages import BotMessages, REFERRAL_FIELDS, SAMPLE, render_plain
 from .storage import ExtensionsStorage, utc_now_iso
 
 
@@ -30,6 +35,18 @@ ELIGIBILITY_MODE_LABELS = {
 }
 
 
+CAMPAIGN_COPY_FIELDS = {
+    "banner_file_id", "reward_description", "benefits", "terms",
+    "encouragement", "completed_message", "claim_button",
+    "claim_received", "claim_approved", "claim_rejected", "claim_delivered",
+}
+CAMPAIGN_SETTINGS_FIELDS = {
+    "name", "description", "required_referrals", "reward_type", "target_product_key",
+    "target_package_id", "eligibility_mode", "starts_at", "expires_at", "enabled",
+    "max_total_claims", "max_claims_per_user", "repeatable",
+}
+
+
 class ReferralService:
     """Handles referral links, validation, campaigns, claims, and discount checkout integration."""
 
@@ -42,13 +59,16 @@ class ReferralService:
         wallet_credit_fn: Optional[Callable[[int, float, str, str], Any]] = None,
         send_message_fn: Optional[Callable[..., Any]] = None,
         get_admin_ids_fn: Optional[Callable[[], List[int]]] = None,
+        delivery_send_fn: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> None:
         self.storage = storage
+        self.messages = BotMessages(storage)
         self.fulfillment = fulfillment
         self.get_store_data_fn = get_store_data_fn
         self.parse_price_fn = parse_price_fn
         self.wallet_credit_fn = wallet_credit_fn
         self.send_message_fn = send_message_fn
+        self.delivery_send_fn = delivery_send_fn
         self.get_admin_ids_fn = get_admin_ids_fn or (lambda: [])
 
     def _notify_admins(self, text: str) -> None:
@@ -144,36 +164,47 @@ class ReferralService:
                 """,
                 (referrer_id, int(referred_user_id)),
             )
+        if is_group_verified:
+            self._notify_campaign_completion(referred_user_id, ("start", "verified_group", "activity"))
         return True, "تم تسجيل الإحالة بنجاح."
 
     def mark_user_group_verified(self, user_id: int) -> None:
         now = utc_now_iso()
         with self.storage.connection() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE referrals
                 SET verified_group = 1,
                     status = CASE WHEN status = 'pending' THEN 'valid' ELSE status END,
                     eligibility_reason = CASE WHEN eligibility_reason = 'awaiting_group_join' THEN 'group_verified' ELSE eligibility_reason END,
                     validated_at = CASE WHEN validated_at = '' THEN ? ELSE validated_at END
-                WHERE referred_user_id = ?
+                WHERE referred_user_id = ? AND (verified_group = 0 OR status = 'pending')
                 """,
                 (now, int(user_id)),
             )
 
+        if changed.rowcount:
+            self._notify_campaign_completion(user_id, ("start", "verified_group", "qualifying_purchase", "activity"))
+
     def mark_user_qualifying_purchase(self, user_id: int) -> None:
         with self.storage.connection() as conn:
-            conn.execute(
-                "UPDATE referrals SET qualifying_purchase = 1 WHERE referred_user_id = ?",
+            changed = conn.execute(
+                "UPDATE referrals SET qualifying_purchase = 1 WHERE referred_user_id = ? AND qualifying_purchase = 0",
                 (int(user_id),),
             )
 
+        if changed.rowcount:
+            self._notify_campaign_completion(user_id, ("qualifying_purchase",))
+
     def increment_referred_activity(self, user_id: int) -> None:
         with self.storage.connection() as conn:
-            conn.execute(
+            changed = conn.execute(
                 "UPDATE referrals SET activity_count = activity_count + 1 WHERE referred_user_id = ?",
                 (int(user_id),),
             )
+
+        if changed.rowcount:
+            self._notify_campaign_completion(user_id, ("activity",))
 
     def flag_referral(self, referral_id: int, suspicious: bool, reason: str = "", actor_id: Any = "system") -> bool:
         with self.storage.connection() as conn:
@@ -194,6 +225,9 @@ class ReferralService:
             )
         if cur.rowcount:
             self.storage.add_audit_log("admin", actor_id, "referral_approved_manual", "referral", referral_id)
+            with self.storage.connection() as conn:
+                approved = conn.execute("SELECT referred_user_id FROM referrals WHERE id = ?", (referral_id,)).fetchone()
+            self._notify_campaign_completion(approved["referred_user_id"], ("manual_review", "start"))
             return True
         return False
 
@@ -336,6 +370,134 @@ class ReferralService:
             return True
         return False
 
+    def campaign_copy(self, campaign_id: int) -> Dict[str, str]:
+        raw = self.storage.get_meta(f"referral.copy.{campaign_id}")
+        return json.loads(raw) if raw else {}
+
+    def validate_campaign_edit(self, campaign: Dict[str, Any], key: str, value: Any) -> Any:
+        if key in CAMPAIGN_COPY_FIELDS:
+            if not isinstance(value, str):
+                raise ValueError("استخدم نصاً لهذا الحقل.")
+            if key == "banner_file_id" and value and not re.fullmatch(r"[A-Za-z0-9_-]{10,500}", value):
+                raise ValueError("أرسل معرّف صورة Telegram صالحاً.")
+            if key == "claim_button" and len(value) > 55:
+                raise ValueError("نص الزر يجب ألا يزيد عن 55 حرفاً.")
+            if value and key not in {"banner_file_id", "claim_button"}:
+                allowed = REFERRAL_FIELDS | {"delivery_data"} if key == "claim_delivered" else REFERRAL_FIELDS
+                required = {"delivery_data"} if key == "claim_delivered" else frozenset()
+                render_plain(value, allowed, SAMPLE, required, max_length=700)
+            return value
+        if key not in CAMPAIGN_SETTINGS_FIELDS:
+            raise ValueError("الحقل غير متاح للتعديل.")
+        if key in {"required_referrals", "max_claims_per_user", "max_total_claims"}:
+            if key == "max_total_claims" and value is None:
+                return None
+            if type(value) is not int or value < 1:
+                raise ValueError("استخدم عدداً صحيحاً أكبر من صفر.")
+        elif key in {"enabled", "repeatable"}:
+            if type(value) is not bool:
+                raise ValueError("استخدم true أو false.")
+        elif not isinstance(value, str) or len(value) > (700 if key == "description" else 120):
+            raise ValueError("قيمة النص غير صالحة.")
+        elif key == "name" and not value.strip():
+            raise ValueError("اسم الحملة مطلوب.")
+        elif key == "reward_type" and value not in REWARD_TYPE_LABELS:
+            raise ValueError("نوع المكافأة غير معروف.")
+        elif key == "eligibility_mode" and value not in ELIGIBILITY_MODE_LABELS:
+            raise ValueError("شرط الأهلية غير معروف.")
+        elif key in {"starts_at", "expires_at"}:
+            parsed = self._parse_iso_dt(value)
+            other = self._parse_iso_dt(campaign.get("expires_at" if key == "starts_at" else "starts_at") or "")
+            if value and not parsed:
+                raise ValueError("أرسل تاريخ ISO أو نصاً فارغاً.")
+            if parsed and other and ((key == "starts_at" and parsed > other) or (key == "expires_at" and parsed < other)):
+                raise ValueError("تاريخ النهاية يجب أن يأتي بعد البداية.")
+        if key in {"target_product_key", "target_package_id"}:
+            product = value if key == "target_product_key" else campaign["target_product_key"]
+            package = value if key == "target_package_id" else campaign["target_package_id"]
+            if product:
+                store = self.get_store_data_fn() or {}
+                if product not in store or (package and not any(pkg.get("id") == package for pkg in store[product].get("packages", []))):
+                    raise ValueError("معرّف المنتج أو الباقة غير مطابق للمتجر.")
+            elif package:
+                raise ValueError("اختر المنتج أولاً.")
+        return value
+
+    def save_campaign_edit(self, campaign_id: int, key: str, value: Any, admin_id: int) -> bool:
+        campaign = self.get_campaign(campaign_id)
+        if not campaign:
+            return False
+        value = self.validate_campaign_edit(campaign, key, value)
+        if key not in CAMPAIGN_COPY_FIELDS:
+            return self.update_campaign(campaign_id, {key: value}, actor_id=admin_id)
+        meta_key = f"referral.copy.{campaign_id}"
+        with self.storage.immediate_transaction() as conn:
+            row = conn.execute("SELECT meta_value FROM ext_meta WHERE meta_key = ?", (meta_key,)).fetchone()
+            settings = json.loads(row["meta_value"]) if row else {}
+            settings[key] = value
+            conn.execute(
+                """
+                INSERT INTO ext_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at
+                """,
+                (meta_key, json.dumps(settings, ensure_ascii=False), utc_now_iso()),
+            )
+        return True
+
+    def render_campaign_message(self, campaign_id, custom_key, template_key, default, **values):
+        text = self.campaign_copy(campaign_id).get(custom_key)
+        if text:
+            try:
+                allowed = REFERRAL_FIELDS | {"delivery_data"} if custom_key == "claim_delivered" else REFERRAL_FIELDS
+                return render_plain(text, allowed, values, max_length=700)
+            except ValueError:
+                pass
+        return self.messages.render(template_key, default, **values)
+
+    def _notify_campaign_completion(self, referred_user_id, modes):
+        try:
+            self._send_campaign_completion(referred_user_id, modes)
+        except (SQLiteError, ValueError):
+            logging.getLogger(__name__).warning("Unable to evaluate a referral completion notification.")
+
+    def _send_campaign_completion(self, referred_user_id, modes):
+        if not self.send_message_fn:
+            return
+        with self.storage.connection() as conn:
+            row = conn.execute(
+                "SELECT referrer_user_id, activity_count FROM referrals WHERE referred_user_id = ? AND status = 'valid'",
+                (referred_user_id,),
+            ).fetchone()
+            if not row:
+                return
+            if modes == ("activity",) and not conn.execute(
+                "SELECT 1 FROM referral_campaigns WHERE enabled = 1 AND eligibility_mode = 'activity' AND min_activity_events = ?",
+                (row["activity_count"],),
+            ).fetchone():
+                return
+        referrer = row["referrer_user_id"]
+        for item in self.get_customer_campaign_progress(referrer):
+            campaign = item["campaign"]
+            if not item["eligible"] or campaign["eligibility_mode"] not in modes:
+                continue
+            campaign_id = campaign["id"]
+            text = self.render_campaign_message(
+                campaign_id, "completed_message", "ref_done",
+                f"🎉 مبروك! أكملت الإحالات المطلوبة لمكافأة <b>{html.escape(campaign['name'])}</b>. افتح مركز المكافآت للمطالبة.",
+                referral_count=item["current_referrals"], required_referrals=item["required_referrals"],
+                remaining_referrals=0, reward_name=campaign["name"],
+            )
+            with self.storage.immediate_transaction() as conn:
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO ext_meta (meta_key, meta_value, updated_at) VALUES (?, '1', ?)",
+                    (f"referral.completed.{campaign_id}.{referrer}", utc_now_iso()),
+                ).rowcount
+            if inserted:
+                try:
+                    self.send_message_fn(referrer, text)
+                except Exception:
+                    self._notify_admins("⚠️ تعذّر تأكيد إشعار اكتمال حملة إحالات. يمكن للعميل فتح مركز المكافآت للمطالبة.")
+
     def get_campaign(self, campaign_id: int) -> Optional[Dict[str, Any]]:
         with self.storage.connection() as conn:
             row = conn.execute("SELECT * FROM referral_campaigns WHERE id = ?", (campaign_id,)).fetchone()
@@ -438,7 +600,9 @@ class ReferralService:
 
                 max_total = camp.get("max_total_claims")
                 within_limits = (user_claims < max_per_user) and (max_total is None or total_claims < int(max_total))
-                eligible = (valid_count >= req) and within_limits
+                budget_limit = camp.get("budget_limit")
+                within_budget = budget_limit is None or float(camp.get("budget_spent") or 0.0) < float(budget_limit)
+                eligible = valid_count >= req and within_limits and within_budget
 
                 out.append(
                     {
@@ -665,13 +829,18 @@ class ReferralService:
                 f"👤 المستخدم: <code>{user_id}</code>\n"
                 f"🏆 الحملة: <b>{campaign_name}</b>\n"
                 f"📦 المنتج: {html.escape(prod_name)} / {html.escape(pkg_name)}\n"
+                f"👥 الإحالات المؤهلة: {eligible_refs} | وقت المطالبة: {now_iso}\n"
                 "افتح إدارة الإحالات ← المطالبات المعلقة للاعتماد والتسليم اليدوي."
             )
-            return True, (
+            response = self.render_campaign_message(
+                campaign_id, "claim_received", "ref_requested",
                 f"✅ تم تسجيل استحقاقك لمكافأة <b>{campaign_name}</b> بنجاح!\n"
                 f"🔢 المرجع: <code>{claim_ref}</code>\n"
-                "⏳ الطلب بانتظار موافقة وتسليم الإدارة، وحقك محفوظ بالكامل."
-            ), {"claim_id": claim_id, "claim_ref": claim_ref, "status": "pending_admin_approval"}
+                "⏳ الطلب بانتظار موافقة وتسليم الإدارة، وحقك محفوظ بالكامل.",
+                reward_name=camp["name"], referral_count=eligible_refs,
+                required_referrals=req, remaining_referrals=0,
+            )
+            return True, response, {"claim_id": claim_id, "claim_ref": claim_ref, "status": "pending_admin_approval"}
 
         # Auto-fulfill enabled (check budget if supplier-linked)
         if is_supplier_linked and budget_limit is not None:
@@ -744,31 +913,84 @@ class ReferralService:
             "✅ تم حفظ استحقاقك بالكامل وإشعار الإدارة للمعالجة دون ضياع حقك."
         ), {"claim_id": claim_id, "claim_ref": claim_ref, "status": "failed_preserved", "order_id": order_id}
 
+    def admin_decide_claim(self, claim_id: int, admin_id: int, *, approve: bool) -> Tuple[bool, str]:
+        status = "approved" if approve else "rejected"
+        with self.storage.immediate_transaction() as conn:
+            claim = conn.execute(
+                """SELECT rc.*, c.name AS campaign_name FROM referral_claims rc
+                   JOIN referral_campaigns c ON c.id = rc.campaign_id WHERE rc.id = ?""", (claim_id,),
+            ).fetchone()
+            if not claim or claim["status"] != "pending_admin_approval":
+                return False, "لا توجد مطالبة معلقة قابلة للقبول أو الرفض."
+            conn.execute("UPDATE referral_claims SET status = ?, updated_at = ? WHERE id = ?",
+                         (status, utc_now_iso(), claim_id))
+        self.storage.add_audit_log("admin", admin_id, f"referral_claim_{status}", "claim", claim_id)
+        label = "تم قبول المطالبة وهي بانتظار التسليم." if approve else "تم رفض المطالبة."
+        if self.send_message_fn:
+            custom_key, template_key = ("claim_approved", "ref_approved") if approve else ("claim_rejected", "ref_rejected")
+            message = self.render_campaign_message(
+                claim["campaign_id"], custom_key, template_key, label, reward_name=claim["campaign_name"],
+            )
+            try:
+                self.send_message_fn(claim["user_id"], message)
+            except Exception:
+                pass
+        return True, label
+
+    def admin_confirm_claim_delivery(self, claim_id: int, admin_id: int) -> bool:
+        with self.storage.immediate_transaction() as conn:
+            confirmed = conn.execute(
+                """
+                UPDATE referral_claims SET status = 'completed', notes = ?, updated_at = ?
+                WHERE id = ? AND status = 'delivery_uncertain'
+                """,
+                ("تحققت الإدارة من وصول المكافأة.", utc_now_iso(), claim_id),
+            ).rowcount
+        if confirmed:
+            self.storage.add_audit_log("admin", admin_id, "referral_claim_delivery_verified", "claim", claim_id)
+        return bool(confirmed)
+
     def admin_approve_claim(self, claim_id: int, admin_id: Any, delivery_note: str = "") -> Tuple[bool, str]:
+        if delivery_note and not self.fulfillment._delivery_text(delivery_note):
+            return False, "أرسل بيانات تسليم صالحة وآمنة."
         with self.storage.immediate_transaction() as conn:
             claim = conn.execute("SELECT * FROM referral_claims WHERE id = ?", (int(claim_id),)).fetchone()
             if not claim:
                 return False, "المطالبة غير موجودة."
             if claim["status"] == "completed":
                 return False, "تم تنفيذ هذه المطالبة مسبقاً."
-            if claim["status"] not in ("pending_admin_approval", "failed_preserved"):
-                return False, "المطالبة ليست في حالة انتظار التسليم اليدوي."
-            now = utc_now_iso()
+            if claim["status"] not in ("pending_admin_approval", "failed_preserved", "approved"):
+                return False, "حالة المطالبة الحالية لا تسمح بإرسال تسليم جديد."
             conn.execute(
-                "UPDATE referral_claims SET status = 'completed', notes = ?, updated_at = ? WHERE id = ?",
-                (delivery_note or "تم الاعتماد والتسليم بواسطة الإدارة.", now, int(claim_id)),
+                "UPDATE referral_claims SET status = 'delivering', updated_at = ? WHERE id = ?",
+                (utc_now_iso(), int(claim_id)),
             )
-        self.storage.add_audit_log("admin", admin_id, "referral_claim_approved", "claim", claim_id)
-        if self.send_message_fn:
-            try:
-                self.send_message_fn(
-                    int(claim["user_id"]),
-                    f"🎉 <b>تم اعتماد وتسليم مكافأة الإحالة الخاصة بك!</b>\n"
-                    f"🔖 المرجع: <code>{claim['claim_ref']}</code>\n"
-                    + (f"📦 <b>التفاصيل:</b>\n<code>{html.escape(delivery_note)}</code>" if delivery_note else ""),
-                )
-            except Exception:
-                pass
+        result = None
+        try:
+            campaign = self.get_campaign(claim["campaign_id"])
+            message = self.render_campaign_message(
+                claim["campaign_id"], "claim_delivered", "ref_delivered",
+                f"🎉 <b>تم اعتماد وتسليم مكافأة الإحالة الخاصة بك!</b>\n"
+                f"🔖 المرجع: <code>{claim['claim_ref']}</code>\n"
+                + (f"📦 <b>التفاصيل:</b>\n<code>{html.escape(delivery_note)}</code>" if delivery_note else ""),
+                reward_name=campaign["name"], delivery_data=delivery_note,
+            )
+            if self.delivery_send_fn:
+                result = self.delivery_send_fn(int(claim["user_id"]), message)
+        except Exception:
+            pass
+        status = "completed" if result is True else ("approved" if result is False else "delivery_uncertain")
+        with self.storage.connection() as conn:
+            conn.execute(
+                "UPDATE referral_claims SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND status = 'delivering'",
+                (status, "تم إرسال الإشعار عبر Telegram." if result is True else "لم يتأكد إرسال إشعار التسليم.",
+                 utc_now_iso(), int(claim_id)),
+            )
+        self.storage.add_audit_log("admin", admin_id, "referral_claim_delivery", "claim", claim_id, status=status)
+        if result is False:
+            return False, "رفض Telegram الرسالة. أعد التسليم من المطالبات المقبولة."
+        if result is not True:
+            return False, "نتيجة الإرسال غير مؤكدة. راجع المحادثة قبل أي إعادة إرسال."
         return True, "تم اعتماد وتسليم المكافأة بنجاح."
 
     # ------------------------------------------------------------------

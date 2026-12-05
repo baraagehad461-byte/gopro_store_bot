@@ -81,6 +81,7 @@ class CentralWalletService:
         order_ref: str = "",
         idempotency_key: str = "",
         status: str = "completed",
+        reject_duplicate: bool = False,
     ) -> Tuple[bool, Dict[str, Any], str]:
         """Atomically adjust accounting_balance, actual_available_funds, or both."""
         if bucket not in ("accounting", "actual", "both"):
@@ -95,7 +96,7 @@ class CentralWalletService:
                 ).fetchone()
                 if dup:
                     w = dict(conn.execute("SELECT * FROM central_supplier_wallet WHERE id = 1").fetchone())
-                    return True, w, "تمت معالجة هذه المعاملة مسبقاً (حماية التكرار)."
+                    return not reject_duplicate, w, "تم تسجيل هذه المعاملة مسبقاً؛ راجع حالتها قبل إعادة الإرسال."
 
             row = conn.execute("SELECT * FROM central_supplier_wallet WHERE id = 1").fetchone()
             acc = float(row["accounting_balance"])
@@ -247,6 +248,8 @@ class CentralWalletService:
         ok, reason = self.can_auto_fund(supplier, amount, action="topup", require_actual_funds=True)
         if not ok:
             return False, reason
+        if not idempotency_key:
+            return False, "يلزم معرف ثابت لعملية الشحن التلقائي."
 
         # Reserve/debit central funds BEFORE external API call
         deb_ok, _, deb_msg = self.adjust_balance(
@@ -257,7 +260,8 @@ class CentralWalletService:
             actor_id=actor_id,
             supplier_id=int(supplier["id"]),
             idempotency_key=idempotency_key,
-            status="completed",
+            status="pending_reconciliation",
+            reject_duplicate=True,
         )
         if not deb_ok:
             return False, deb_msg
@@ -265,10 +269,15 @@ class CentralWalletService:
         try:
             adapter = get_adapter_for_supplier(supplier, decrypt_secret)
             adapter.topup_balance(float(amount), metadata={"idempotency_key": idempotency_key})
+            with self.storage.connection() as conn:
+                conn.execute(
+                    "UPDATE central_wallet_transactions SET status = 'completed' WHERE idempotency_key = ? AND status = 'pending_reconciliation'",
+                    (idempotency_key,),
+                )
             return True, f"تم شحن رصيد المورد {supplier['name']} بمبلغ {amount} بنجاح."
         except SupplierAPIError as exc:
             safe_err = redact_secrets(str(exc))
-            if exc.ambiguous_timeout:
+            if exc.ambiguous_timeout or not exc.confirmed_not_executed:
                 # Uncertain outcome: NEVER auto-refund or retry blindly
                 with self.storage.connection() as conn:
                     conn.execute(
@@ -277,7 +286,7 @@ class CentralWalletService:
                     )
                 return False, f"نتيجة شحن المورد غير مؤكدة؛ تم تعليق المعاملة للتسوية: {safe_err}"
             # Confirmed not executed -> reverse central debit once
-            self.adjust_balance(
+            reversed_ok, _, _ = self.adjust_balance(
                 amount=float(amount),
                 bucket="both",
                 trans_type="topup_reversal",
@@ -286,9 +295,11 @@ class CentralWalletService:
                 supplier_id=int(supplier["id"]),
                 idempotency_key=f"rev-{idempotency_key}",
             )
+            if reversed_ok:
+                self._mark_topup_reversed(idempotency_key)
             return False, safe_err
         except (UnsupportedSupplierProtocolError, EncryptionNotConfiguredError, ValueError) as exc:
-            self.adjust_balance(
+            reversed_ok, _, _ = self.adjust_balance(
                 amount=float(amount),
                 bucket="both",
                 trans_type="topup_reversal",
@@ -297,7 +308,16 @@ class CentralWalletService:
                 supplier_id=int(supplier["id"]),
                 idempotency_key=f"rev-{idempotency_key}",
             )
+            if reversed_ok:
+                self._mark_topup_reversed(idempotency_key)
             return False, redact_secrets(str(exc))
+
+    def _mark_topup_reversed(self, idempotency_key: str) -> None:
+        with self.storage.connection() as conn:
+            conn.execute(
+                "UPDATE central_wallet_transactions SET status = 'reversed' WHERE idempotency_key = ? AND status = 'pending_reconciliation'",
+                (idempotency_key,),
+            )
 
     def record_supplier_spend(
         self,

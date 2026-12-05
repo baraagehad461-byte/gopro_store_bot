@@ -248,7 +248,8 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             except requests.RequestException as exc:
                 raise SupplierAPIError(
                     self._safe_error(f"Supplier HTTP client error: {exc}"),
-                    confirmed_not_executed=True,
+                    confirmed_not_executed=not is_order_creation,
+                    ambiguous_timeout=is_order_creation,
                 ) from exc
 
             try:
@@ -269,7 +270,7 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             insufficient = any(tok in err_lower for tok in ("insufficient", "low balance", "not enough balance", "credit")) or resp.status_code == 402
             unavailable = any(tok in err_lower for tok in ("out of stock", "unavailable", "not available", "sold out"))
 
-            if is_order_creation and resp.status_code in (408, 429, 500, 502, 503, 504):
+            if is_order_creation and (resp.status_code in (408, 429) or resp.status_code >= 500 or resp.is_redirect):
                 raise SupplierAPIError(
                     self._safe_error(f"Ambiguous supplier response ({resp.status_code}): {err_msg}"),
                     http_status=resp.status_code,
@@ -415,6 +416,11 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             "raw": data,
         }
 
+    def _read_supplier_state(self, endpoint: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+        if str(endpoint.get("method", "GET")).strip().upper() != "GET":
+            raise SupplierAPIError("الاستعلام الآلي عن حالة المورد أو رصيده يتطلب نقطة GET موثقة.")
+        return self._request("GET", endpoint["path"], context=context, allow_retry=True)
+
     def get_balance(self) -> Dict[str, Any]:
         ep = self.endpoints.get("balance") or {}
         path = ep.get("path")
@@ -426,8 +432,7 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
                 "status": "unsupported",
                 "message": "المورد لا يوفر نقطة نهاية للاستعلام عن الرصيد.",
             }
-        method = ep.get("method", "GET")
-        _, data = self._request(method, path, allow_retry=(method.upper() == "GET"))
+        _, data = self._read_supplier_state(ep)
         bal_path = ep.get("balance_path", "balance")
         curr_path = ep.get("currency_path", "currency")
         raw_bal = extract_json_path(data, bal_path)
@@ -507,9 +512,8 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         if cost_val is None:
             cost_val = extract_json_path(data, "data.cost")
 
-        delivery = extract_json_path(data, rm.get("delivery_path", "delivery"))
-        if delivery is None:
-            delivery = extract_json_path(data, "data.delivery") or extract_json_path(data, "result") or extract_json_path(data, "credentials")
+        delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
+        delivery = self._extract_delivery(data, delivery_path, bool(order_context.get("telegram_delivery")), creation=True)
 
         completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
         failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "unavailable", "insufficient_balance"])}
@@ -533,6 +537,19 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             "raw": data,
         }
 
+    @staticmethod
+    def _extract_delivery(data: Any, configured_path: Optional[str], telegram: bool, *, creation: bool) -> Any:
+        if configured_path and telegram:
+            return extract_json_path(data, configured_path)
+        delivery = extract_json_path(data, configured_path or "delivery")
+        if delivery is None:
+            delivery = extract_json_path(data, "data.delivery")
+        if delivery is None and not telegram:
+            delivery = extract_json_path(data, "result")
+            if delivery is None and creation:
+                delivery = extract_json_path(data, "credentials")
+        return delivery
+
     def get_order_status(self, external_order_id: str, extra_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         ep = self.endpoints.get("order_status") or {}
         path = ep.get("path")
@@ -540,17 +557,15 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             return {"supported": False, "status": "unknown"}
 
         ctx = {"external_order_id": external_order_id, "order_id": external_order_id, **(extra_context or {})}
-        method = ep.get("method", "GET")
-        _, data = self._request(method, path, context=ctx, allow_retry=(method.upper() == "GET"))
+        _, data = self._read_supplier_state(ep, ctx)
         rm = self.response_mapping
         raw_status = str(
             extract_json_path(data, ep.get("status_path") or rm.get("status_path", "status"))
             or extract_json_path(data, "data.status")
             or "unknown"
         ).lower()
-        delivery = extract_json_path(data, ep.get("delivery_path") or rm.get("delivery_path", "delivery"))
-        if delivery is None:
-            delivery = extract_json_path(data, "data.delivery") or extract_json_path(data, "result")
+        delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
+        delivery = self._extract_delivery(data, delivery_path, bool(ctx.get("telegram_delivery")), creation=False)
         cost_val = extract_json_path(data, rm.get("cost_path", "cost"))
 
         completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
@@ -568,6 +583,11 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             "supported": True,
             "external_order_id": external_order_id,
             "status": norm,
+            "confirmed_not_executed": (
+                norm == "failed"
+                and bool(ep.get("confirmed_not_executed_path"))
+                and extract_json_path(data, ep["confirmed_not_executed_path"]) is True
+            ),
             "raw_status": raw_status,
             "delivery": delivery,
             "cost": float(cost_val) if cost_val is not None else None,

@@ -12,11 +12,17 @@ from urllib.parse import quote_plus
 
 from telebot import types
 
+from button_styles import inline_button
+
 from .analytics import AnalyticsService
 from .central_wallet import FUNDING_MODE_LABELS, CentralWalletService
 from .exported_api import ExportedAPIService
-from .fulfillment import FulfillmentEngine
-from .referrals import ELIGIBILITY_MODE_LABELS, REWARD_TYPE_LABELS, ReferralService
+from .fulfillment import DEFAULT_MAPPING_MIN_PROFIT, FulfillmentEngine
+from .messages import BotMessages, REFERRAL_FIELDS, TEMPLATES, render_plain
+from .referrals import (
+    CAMPAIGN_COPY_FIELDS, CAMPAIGN_SETTINGS_FIELDS, ELIGIBILITY_MODE_LABELS,
+    REWARD_TYPE_LABELS, ReferralService,
+)
 from .security import is_encryption_key_configured, redact_secrets
 from .storage import ExtensionsStorage
 
@@ -44,6 +50,12 @@ ORDER_STATUS_AR = {
     "payment_confirmed": "✅ تم تأكيد الدفع",
     "fulfillment_pending": "🕒 بانتظار التنفيذ",
     "processing": "⚙️ قيد التنفيذ",
+    "supplier_dispatching": "🕒 تحضير الإرسال للمورد؛ افحص يدوياً إذا طال الانتظار",
+    "awaiting_delivery": "⏳ اكتمل التنفيذ لدى المورد، بانتظار بيانات التسليم",
+    "delivery_ready": "📦 بيانات التسليم جاهزة للإرسال",
+    "delivery_sending": "🕒 بدأ إرسال التسليم، راجع المحادثة إذا استمر",
+    "delivery_failed": "❌ تعذّر إرسال التسليم",
+    "delivery_uncertain": "⚠️ نتيجة إرسال التسليم غير مؤكدة",
     "supplier_outcome_unknown": "❓ نتيجة المورد غير مؤكدة",
     "completed": "✅ مكتمل",
     "failed": "❌ فشل",
@@ -89,9 +101,17 @@ class ExtensionTelegramUI:
         user_states: Dict[int, Dict[str, Any]],
         save_user_state_fn: Callable[[int, Dict[str, Any]], None],
         format_currency_fn: Callable[[Any], str],
+        has_core_message_templates: bool = True,
     ) -> None:
         self.bot = bot
         self.storage = storage
+        self.messages = BotMessages(storage)
+        self.editable_message_templates = (
+            TEMPLATES if has_core_message_templates else {
+                key: spec for key, spec in TEMPLATES.items()
+                if key in {"delivered", "thanks"} or key.startswith("ref_")
+            }
+        )
         self.central_wallet = central_wallet
         self.fulfillment = fulfillment
         self.exported_api = exported_api
@@ -173,8 +193,8 @@ class ExtensionTelegramUI:
 
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton("📤 مشاركة رابط الدعوة", url=share_url),
-            types.InlineKeyboardButton("🏆 المكافآت والتفعيل بالدعوات", callback_data="cust_rewards"),
+            inline_button("📤 مشاركة رابط الدعوة", "success", url=share_url),
+            inline_button("🏆 المكافآت والتفعيل بالدعوات", "success", callback_data="cust_rewards"),
             types.InlineKeyboardButton("🔄 تحديث الإحصائيات", callback_data="cust_referrals"),
         )
         if call:
@@ -198,6 +218,7 @@ class ExtensionTelegramUI:
         else:
             for item in progress_list:
                 c = item["campaign"]
+                copy = self.referrals.campaign_copy(c["id"])
                 r_label = REWARD_TYPE_LABELS.get(c["reward_type"], c["reward_type"])
                 elig_label = ELIGIBILITY_MODE_LABELS.get(c.get("eligibility_mode", "start"), "بدء البوت")
                 reward_detail = r_label
@@ -222,10 +243,11 @@ class ExtensionTelegramUI:
                 if c.get("description"):
                     lines.append(f"📝 {self._esc(c['description'])}")
                 lines.append("───────────────")
+                markup.add(types.InlineKeyboardButton(f"تفاصيل {c['name'][:30]}", callback_data=f"cust_campaign_{c['id']}"))
                 if item["eligible"]:
                     markup.add(
-                        types.InlineKeyboardButton(
-                            f"🎁 المطالبة بمكافأة: {c['name'][:28]}",
+                        inline_button(
+                            copy.get("claim_button") or f"🎁 المطالبة بمكافأة: {c['name'][:28]}", "success",
                             callback_data=f"cust_claim_{c['id']}",
                         )
                     )
@@ -235,7 +257,11 @@ class ExtensionTelegramUI:
             status_map = {
                 "completed": "✅ مكتمل",
                 "processing": "⚙️ قيد التنفيذ",
-                "pending_admin_approval": "⏳ بانتظار تسليم الإدارة",
+                "pending_admin_approval": "⏳ بانتظار مراجعة الإدارة",
+                "approved": "✅ تم القبول وبانتظار التسليم",
+                "delivering": "🕒 جارٍ إرسال التسليم",
+                "delivery_uncertain": "⚠️ التسليم يحتاج مراجعة الإدارة",
+                "rejected": "❌ مرفوض",
                 "failed_preserved": "🛡 محفوظ الحق للمراجعة",
                 "cancelled": "🚫 ملغي",
             }
@@ -244,7 +270,7 @@ class ExtensionTelegramUI:
                 lines.append(f"• <code>{cl['claim_ref']}</code> — {self._esc(cl['campaign_name'])} ({st})")
 
         markup.add(
-            types.InlineKeyboardButton("🔗 رابط الدعوة والإحالات", callback_data="cust_referrals"),
+            inline_button("🔗 رابط الدعوة والإحالات", "success", callback_data="cust_referrals"),
             types.InlineKeyboardButton("🔄 تحديث", callback_data="cust_rewards"),
         )
         text = "\n".join(lines)
@@ -385,7 +411,7 @@ class ExtensionTelegramUI:
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
         markup.add(
-            types.InlineKeyboardButton("🏦 المحفظة المركزية للموردين", callback_data="ext_adm_cw_menu"),
+            inline_button("🏦 المحفظة المركزية للموردين", "success", callback_data="ext_adm_cw_menu"),
             types.InlineKeyboardButton("⚙️ إعدادات API العملاء", callback_data="ext_adm_api_ctrl"),
         )
         markup.add(
@@ -402,8 +428,9 @@ class ExtensionTelegramUI:
         )
         markup.add(
             types.InlineKeyboardButton("📈 إحصائيات البوت", callback_data="ext_adm_analytics"),
-            types.InlineKeyboardButton("🎁 إدارة الإحالات والمكافآت", callback_data="ext_adm_referrals"),
+            inline_button("🎁 إدارة الإحالات والمكافآت", "success", callback_data="ext_adm_referrals"),
         )
+        markup.add(types.InlineKeyboardButton("إدارة رسائل البوت", callback_data="ext_msg_menu"))
         markup.add(types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main"))
         if call:
             self.safe_edit(call, text, reply_markup=markup)
@@ -772,11 +799,17 @@ class ExtensionTelegramUI:
             + (f"⚠️ <b>ملاحظة/خطأ:</b> <code>{self._esc(o['sanitized_error'])}</code>\n" if o.get("sanitized_error") else "")
         )
         markup = types.InlineKeyboardMarkup(row_width=2)
-        if o["order_status"] in ("processing", "supplier_outcome_unknown"):
+        if o["order_status"] in ("processing", "supplier_outcome_unknown", "awaiting_delivery"):
             markup.add(types.InlineKeyboardButton("🔄 تسوية وفحص مع المورد", callback_data=f"ext_adm_ord_rec_{order_id}"))
-        if o["order_status"] in ("requires_admin_attention", "payment_confirmed", "failed"):
+        if (o["order_status"] in ("requires_admin_attention", "payment_confirmed", "failed")
+                and o["fulfillment_status"] != "supplier_outcome_unknown"):
             markup.add(types.InlineKeyboardButton("🔁 إعادة محاولة التنفيذ", callback_data=f"ext_adm_ord_retry_{order_id}"))
-        if o["order_status"] != "completed":
+        if o["order_status"] in ("delivery_ready", "delivery_failed"):
+            markup.add(types.InlineKeyboardButton("📤 إرسال بيانات التسليم", callback_data=f"ext_adm_ord_send_{order_id}"))
+        if o["order_status"] not in (
+            "completed", "cancelled", "refunded", "delivery_sending", "delivery_uncertain",
+            "supplier_dispatching", "processing", "supplier_outcome_unknown",
+        ):
             markup.add(types.InlineKeyboardButton("✍️ تسليم يدوي للعميل", callback_data=f"ext_adm_ord_manual_{order_id}"))
         if o["order_status"] not in ("completed", "refunded"):
             markup.add(types.InlineKeyboardButton("↩️ تعليم كمسترد (Refund)", callback_data=f"ext_adm_ord_ref_{order_id}"))
@@ -826,7 +859,7 @@ class ExtensionTelegramUI:
                 SELECT rc.*, c.name AS campaign_name
                 FROM referral_claims rc
                 JOIN referral_campaigns c ON c.id = rc.campaign_id
-                WHERE rc.status IN ('pending_admin_approval', 'failed_preserved')
+                WHERE rc.status IN ('pending_admin_approval', 'failed_preserved', 'approved', 'delivering', 'delivery_uncertain')
                 ORDER BY rc.id DESC LIMIT 10
                 """
             ).fetchall()
@@ -876,8 +909,97 @@ class ExtensionTelegramUI:
     # ------------------------------------------------------------------
     # Register Callback & Text Handlers
     # ------------------------------------------------------------------
+    def send_campaign_details(self, chat_id: int, item: Dict[str, Any], *, preview: bool = False) -> None:
+        campaign = item["campaign"]
+        copy = self.referrals.campaign_copy(campaign["id"])
+        current, required = item["current_referrals"], item["required_referrals"]
+        blocks = min(10, current * 10 // max(1, required))
+        values = {"referral_count": current, "required_referrals": required,
+                  "remaining_referrals": item["remaining_referrals"], "reward_name": campaign["name"]}
+        lines = [
+            f"<b>{self._esc(campaign['name'])}</b>",
+            self._esc(campaign.get("description", "")),
+            f"التقدم: <b>{current}/{required}</b> | المتبقي: {item['remaining_referrals']}",
+            "█" * blocks + "░" * (10 - blocks),
+            self._esc(ELIGIBILITY_MODE_LABELS.get(campaign["eligibility_mode"], "")),
+        ]
+        key = "completed_message" if item["eligible"] else "encouragement"
+        for name in ("reward_description", "benefits", "terms", key):
+            if copy.get(name):
+                lines.append(render_plain(copy[name], REFERRAL_FIELDS, values, max_length=700))
+        text = "\n".join(line for line in lines if line)
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        if not preview:
+            if item["eligible"]:
+                markup.add(inline_button(
+                    copy.get("claim_button") or "🎁 المطالبة بالمكافأة", "success", callback_data=f"cust_claim_{campaign['id']}",
+                ))
+            markup.add(inline_button("🏆 مركز المكافآت", "success", callback_data="cust_rewards"))
+        banner = copy.get("banner_file_id")
+        if banner:
+            try:
+                self.bot.send_photo(chat_id, banner)
+            except Exception:
+                if preview:
+                    self.bot.send_message(chat_id, "⚠️ تعذّر عرض بانر الحملة. تحقق من معرّف الصورة.")
+        self.bot.send_message(chat_id, text, reply_markup=markup if not preview else None)
+
+    def show_bot_messages(self, call: Any) -> None:
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(*(types.InlineKeyboardButton(label, callback_data=f"ext_msg_view_{key}")
+                     for key, (label, _, _) in self.editable_message_templates.items()))
+        markup.add(types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main"))
+        self.safe_edit(call, "<b>إدارة رسائل البوت</b>", reply_markup=markup)
+
+    def show_bot_message(self, call: Any, key: str) -> None:
+        label, _, variables = TEMPLATES[key]
+        current = self.messages.current(key)
+        markup = types.InlineKeyboardMarkup(row_width=2).add(
+            types.InlineKeyboardButton("✏️ تعديل", callback_data=f"ext_msg_edit_{key}"),
+            types.InlineKeyboardButton("↩️ استعادة الافتراضي", callback_data=f"ext_msg_reset_{key}"),
+            types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_msg_menu"),
+        )
+        allowed = ", ".join("{" + name + "}" for name in sorted(variables))
+        self.safe_edit(call, f"<b>{label}</b>\n\n{self._esc(current)}\n\nالمتغيرات: <code>{allowed or 'لا توجد'}</code>",
+                       reply_markup=markup)
+
     def register_handlers(self) -> None:
         bot = self.bot
+
+        @bot.callback_query_handler(func=lambda c: c.data == "ext_msg_menu")
+        @self.safe_callback
+        def _messages_menu(call):
+            if not self._deny_non_admin(call):
+                self.admin_states.pop(call.from_user.id, None)
+                bot.answer_callback_query(call.id)
+                self.show_bot_messages(call)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_msg_"))
+        @self.safe_callback
+        def _message_action(call):
+            if self._deny_non_admin(call):
+                return
+            action, _, key = call.data.removeprefix("ext_msg_").partition("_")
+            if key not in self.editable_message_templates:
+                bot.answer_callback_query(call.id, "القالب غير متاح في الإصدار الحالي.", show_alert=True)
+                return
+            admin_id = call.from_user.id
+            state = self.admin_states.get(admin_id, {})
+            if action == "edit":
+                self.admin_states[admin_id] = {"action": "ext_message_edit", "key": key}
+                bot.answer_callback_query(call.id)
+                bot.send_message(call.message.chat.id, "أرسل نص القالب الجديد، أو /cancel للإلغاء.")
+                return
+            if action == "save":
+                if state.get("action") != "ext_message_preview" or state.get("key") != key:
+                    bot.answer_callback_query(call.id, "انتهت المعاينة. افتح القالب مجدداً.", show_alert=True)
+                    return
+                self.messages.save(key, state["template"])
+            elif action == "reset":
+                self.messages.reset(key)
+            self.admin_states.pop(admin_id, None)
+            bot.answer_callback_query(call.id, "تم الحفظ." if action in ("save", "reset") else "")
+            self.show_bot_message(call, key)
 
         # Customer buttons & callbacks
         @bot.message_handler(func=lambda m: m.text in ("🎁 الإحالات والدعوات", "الإحالات والدعوات", "/referrals"))
@@ -899,6 +1021,19 @@ class ExtensionTelegramUI:
         def _cust_rew_cb(call):
             bot.answer_callback_query(call.id)
             self.show_customer_rewards(call.message.chat.id, call.from_user.id, call=call)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("cust_campaign_"))
+        @self.safe_callback
+        @self._report_referral_callback_errors
+        def _customer_campaign(call):
+            cid = int(call.data.removeprefix("cust_campaign_"))
+            item = next((x for x in self.referrals.get_customer_campaign_progress(call.from_user.id)
+                         if x["campaign"]["id"] == cid), None)
+            if item is None:
+                bot.answer_callback_query(call.id, "الحملة غير متاحة.", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            self.send_campaign_details(call.message.chat.id, item)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("cust_claim_"))
         @self.safe_callback
@@ -1489,6 +1624,16 @@ class ExtensionTelegramUI:
             bot.answer_callback_query(call.id, res.get("message", res.get("status", ""))[:180], show_alert=True)
             self.show_order_detail(call, oid)
 
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ord_send_"))
+        @self.safe_callback
+        def _adm_ord_send(call):
+            if self._deny_non_admin(call):
+                return
+            oid = int(call.data.removeprefix("ext_adm_ord_send_"))
+            result = self.fulfillment.send_customer_delivery(oid, allow_retry=True)
+            bot.answer_callback_query(call.id, result.get("message", "")[:180], show_alert=True)
+            self.show_order_detail(call, oid)
+
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ord_manual_"))
         @self.safe_callback
         def _adm_ord_manual(call):
@@ -1572,9 +1717,14 @@ class ExtensionTelegramUI:
                 f"📦 الهدف: {self._esc(c['target_product_key'] or 'عام')} / {self._esc(c['target_package_id'] or '-')}\n"
                 f"📌 شرط الأهلية: {ELIGIBILITY_MODE_LABELS.get(c['eligibility_mode'], c['eligibility_mode'])}\n"
                 f"⚙️ تنفيذ تلقائي: {'نعم' if c['auto_fulfill'] else 'لا'} | السماح بمورد مدفوع تلقائياً: {'نعم' if c['allow_paid_supplier_auto_fulfill'] else 'لا'}\n"
-                f"💰 الميزانية المنفقة: {c['budget_spent']} / {c['budget_limit'] or 'غير محددة'}"
+                f"💰 الميزانية المنفقة: {c['budget_spent']} / {c['budget_limit'] or 'غير محددة'}\n"
+                "مطالبات عملاء تيليجرام تمر بالتسليم اليدوي."
             )
             markup = types.InlineKeyboardMarkup(row_width=2)
+            markup.add(
+                types.InlineKeyboardButton("✏️ تعديل تفاصيل الحملة", callback_data=f"ext_adm_campaign_edit_{cid}"),
+                types.InlineKeyboardButton("👁️ معاينة الحملة", callback_data=f"ext_adm_campaign_preview_{cid}"),
+            )
             markup.add(
                 types.InlineKeyboardButton("🔴 تعطيل" if c["enabled"] else "🟢 تفعيل", callback_data=f"ext_adm_camp_tog_{cid}"),
                 types.InlineKeyboardButton("🤖 تفعيل/إيقاف التنفيذ التلقائي", callback_data=f"ext_adm_camp_auto_{cid}"),
@@ -1584,6 +1734,46 @@ class ExtensionTelegramUI:
                 types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_adm_referrals"),
             )
             self.safe_edit(call, text, reply_markup=markup)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_campaign_"))
+        @self.safe_callback
+        @self._report_referral_callback_errors
+        def _campaign_settings(call):
+            if self._deny_non_admin(call):
+                return
+            action, _, raw_id = call.data.removeprefix("ext_adm_campaign_").partition("_")
+            cid = int(raw_id)
+            campaign = self.referrals.get_campaign(cid)
+            if not campaign:
+                bot.answer_callback_query(call.id, "الحملة غير موجودة.", show_alert=True)
+                return
+            uid = call.from_user.id
+            chat = call.message.chat.id
+            if action == "preview":
+                required = campaign["required_referrals"]
+                bot.answer_callback_query(call.id)
+                self.send_campaign_details(chat, {"campaign": campaign, "current_referrals": max(0, required - 1),
+                                                  "required_referrals": required, "remaining_referrals": 1,
+                                                  "eligible": False}, preview=True)
+            elif action == "edit":
+                self.admin_states[uid] = {"action": "ext_campaign_field", "campaign_id": cid}
+                bot.answer_callback_query(call.id)
+                fields = ", ".join(sorted(CAMPAIGN_COPY_FIELDS | CAMPAIGN_SETTINGS_FIELDS))
+                bot.send_message(chat, "أرسل الحقل والقيمة، مثلاً <code>description | اكتب وصف الحملة</code>. "
+                                 "للأرقام استخدم القيمة مباشرة، وللتفعيل استخدم true أو false.\n"
+                                 f"<code>{fields}</code>\n/cancel للإلغاء.")
+            elif action == "save":
+                state = self.admin_states.get(uid, {})
+                if state.get("action") != "ext_campaign_confirm" or state.get("campaign_id") != cid:
+                    bot.answer_callback_query(call.id, "انتهت المعاينة.", show_alert=True)
+                    return
+                self.referrals.save_campaign_edit(cid, state["field"], state["value"], uid)
+                self.admin_states.pop(uid, None)
+                bot.answer_callback_query(call.id, "تم تحديث الحملة.")
+                bot.send_message(chat, "تم حفظ الحقل المحدد في الحملة الحالية.")
+            elif action == "cancel":
+                self.admin_states.pop(uid, None)
+                bot.answer_callback_query(call.id, "تم الإلغاء.")
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_camp_tog_"))
         @self.safe_callback
@@ -1641,7 +1831,7 @@ class ExtensionTelegramUI:
                     SELECT rc.*, c.name AS campaign_name
                     FROM referral_claims rc
                     JOIN referral_campaigns c ON c.id = rc.campaign_id
-                    WHERE rc.status IN ('pending_admin_approval', 'failed_preserved')
+                    WHERE rc.status IN ('pending_admin_approval', 'failed_preserved', 'approved', 'delivering', 'delivery_uncertain')
                     ORDER BY rc.id DESC LIMIT 10
                     """
                 ).fetchall()
@@ -1650,15 +1840,41 @@ class ExtensionTelegramUI:
             if not rows:
                 lines.append("لا توجد مطالبات معلقة حالياً.")
             for r in rows:
-                lines.append(f"• <code>{r['claim_ref']}</code> | مستخدم {r['user_id']} | {self._esc(r['campaign_name'])} | {r['status']}")
-                markup.add(
-                    types.InlineKeyboardButton(
-                        f"✅ اعتماد وتسليم {r['claim_ref']}",
-                        callback_data=f"ext_adm_ref_clm_app_{r['id']}",
+                lines.append(f"• <code>{r['claim_ref']}</code> | مستخدم {r['user_id']} | {self._esc(r['campaign_name'])} | {r['status']} | {r['created_at']}")
+                if r["status"] == "pending_admin_approval":
+                    markup.row(
+                        types.InlineKeyboardButton("✅ قبول", callback_data=f"ext_adm_clm_ok_{r['id']}"),
+                        types.InlineKeyboardButton("❌ رفض", callback_data=f"ext_adm_clm_no_{r['id']}"),
                     )
-                )
+                if r["status"] in ("pending_admin_approval", "failed_preserved", "approved"):
+                    markup.row(
+                        types.InlineKeyboardButton(f"📦 تسليم {r['claim_ref']}", callback_data=f"ext_adm_ref_clm_app_{r['id']}"),
+                        types.InlineKeyboardButton("التواصل مع العميل", url=f"tg://user?id={r['user_id']}"),
+                    )
+                else:
+                    markup.add(types.InlineKeyboardButton("التواصل مع العميل", url=f"tg://user?id={r['user_id']}"))
+                    if r["status"] == "delivery_uncertain":
+                        markup.add(types.InlineKeyboardButton(
+                            "تأكيد وصول المكافأة بعد التحقق", callback_data=f"ext_adm_clm_verify_{r['id']}",
+                        ))
             markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_adm_referrals"))
             self.safe_edit(call, "\n".join(lines), reply_markup=markup)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_clm_"))
+        @self.safe_callback
+        @self._report_referral_callback_errors
+        def _claim_decision(call):
+            if self._deny_non_admin(call):
+                return
+            action, _, raw_id = call.data.removeprefix("ext_adm_clm_").partition("_")
+            if action == "verify":
+                ok = self.referrals.admin_confirm_claim_delivery(int(raw_id), call.from_user.id)
+                message = "تم تسجيل التحقق من التسليم." if ok else "المطالبة ليست في حالة إرسال غير مؤكد."
+            elif action in ("ok", "no"):
+                _, message = self.referrals.admin_decide_claim(int(raw_id), call.from_user.id, approve=action == "ok")
+            else:
+                return
+            bot.answer_callback_query(call.id, message, show_alert=True)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ref_clm_app_"))
         @self.safe_callback
@@ -2161,6 +2377,49 @@ class ExtensionTelegramUI:
         action = state["action"]
         text = (message.text or "").strip()
 
+        if action in ("ext_message_edit", "ext_message_preview"):
+            key = state["key"]
+            try:
+                preview = self.messages.preview(key, text)
+            except ValueError:
+                self.bot.reply_to(message, "صيغة القالب غير صالحة. راجع المتغيرات وطول النص ثم أعد المحاولة.")
+                return True
+            self.admin_states[admin_id] = {"action": "ext_message_preview", "key": key, "template": text}
+            markup = types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("✅ حفظ", callback_data=f"ext_msg_save_{key}"),
+                types.InlineKeyboardButton("إلغاء", callback_data=f"ext_msg_view_{key}"),
+            )
+            self.bot.reply_to(message, "<b>معاينة ببيانات وهمية</b>\n\n" + preview, reply_markup=markup)
+            return True
+
+        if action in ("ext_campaign_field", "ext_campaign_confirm"):
+            field, sep, candidate = text.partition("|")
+            field, candidate = field.strip(), candidate.strip()
+            cid = state["campaign_id"]
+            campaign = self.referrals.get_campaign(cid)
+            if not sep or campaign is None:
+                self.bot.reply_to(message, "أرسل الحقل ثم | ثم القيمة.")
+                return True
+            try:
+                typed = field in {"required_referrals", "max_total_claims", "max_claims_per_user", "repeatable", "enabled"}
+                value = json.loads(candidate) if typed else candidate
+                value = self.referrals.validate_campaign_edit(campaign, field, value)
+            except ValueError as exc:
+                self.bot.reply_to(message, self._esc(str(exc)))
+                return True
+            current = (self.referrals.campaign_copy(cid) if field in CAMPAIGN_COPY_FIELDS else campaign).get(field)
+            state.update(action="ext_campaign_confirm", field=field, value=value)
+            warning = "\n⚠️ هذا الإعداد قد يغيّر أهلية المطالبات المقبلة." if field in CAMPAIGN_SETTINGS_FIELDS - {"name", "description"} else ""
+            markup = types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("✅ حفظ", callback_data=f"ext_adm_campaign_save_{cid}"),
+                types.InlineKeyboardButton("إلغاء", callback_data=f"ext_adm_campaign_cancel_{cid}"),
+            )
+            self.bot.reply_to(
+                message, f"<b>{self._esc(field)}</b>\nالحالي: {self._esc(current)}\nالمقترح: {self._esc(value)}{warning}",
+                reply_markup=markup,
+            )
+            return True
+
         if action == "ext_sup_add_name":
             self.admin_states[admin_id] = {"action": "ext_sup_add_config", "name": text}
             self.bot.reply_to(
@@ -2282,6 +2541,7 @@ class ExtensionTelegramUI:
                 "🔗 <b>خطوة 3: تحديد المنتج والباقة المحلية</b>\n\n"
                 f"{sample_keys}\n\n"
                 "أرسل: <code>مفتاح_المنتج_المحلي | معرف_الباقة | أقصى_تكلفة_أو_none | أقل_ربح_أو_none | الأولوية</code>\n"
+                "أقل ربح افتراضي للربط الجديد: 50 ج.\n"
                 "مثال: <code>canva | canva_1y | 450 | 80 | 1</code>",
             )
             return True
@@ -2295,7 +2555,9 @@ class ExtensionTelegramUI:
             prod_key, pkg_id = parts[0], parts[1]
             try:
                 max_cost = None if (len(parts) < 3 or parts[2].lower() == "none") else float(parts[2])
-                min_profit = None if (len(parts) < 4 or parts[3].lower() == "none") else float(parts[3])
+                min_profit = DEFAULT_MAPPING_MIN_PROFIT
+                if len(parts) >= 4 and parts[3]:
+                    min_profit = None if parts[3].lower() == "none" else float(parts[3])
             except ValueError:
                 self.bot.reply_to(message, "⚠️ قيم التكلفة والربح يجب أن تكون أرقاماً صحيحة أو none.")
                 return True

@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
+from telebot.apihelper import ApiTelegramException
+
 from .analytics import AnalyticsService
 from .central_wallet import CentralWalletService
 from .exported_api import ExportedAPIService, create_exported_api_blueprint
@@ -46,8 +48,19 @@ def initialize_extensions(
     format_currency_fn: Optional[Callable[[Any], str]] = None,
     db_path: Optional[str] = None,
     legacy_db_path: Optional[str] = None,
+    delivery_send_fn: Optional[Callable[[int, str], Optional[bool]]] = None,
 ) -> ExtensionRegistry:
     """Create and wire all isolated extension services."""
+    has_core_message_templates = delivery_send_fn is not None
+    if delivery_send_fn is None and bot is not None:
+        def send_protected_delivery(chat_id: int, text: str) -> Optional[bool]:
+            try:
+                message = bot.send_message(chat_id, text, parse_mode="HTML", protect_content=True)
+            except ApiTelegramException:
+                return False
+            return True if getattr(message, "message_id", None) else None
+
+        delivery_send_fn = send_protected_delivery
     storage = ExtensionsStorage(db_path=db_path, legacy_db_path=legacy_db_path)
     central_wallet = CentralWalletService(storage=storage)
     fulfillment = FulfillmentEngine(
@@ -57,6 +70,7 @@ def initialize_extensions(
         send_message_fn=send_message_fn,
         get_admin_ids_fn=get_admin_ids_fn,
         central_wallet=central_wallet,
+        delivery_send_fn=delivery_send_fn,
     )
     reconciler = BackgroundReconciler(fulfillment, interval_seconds=60)
     exported_api = ExportedAPIService(
@@ -76,6 +90,7 @@ def initialize_extensions(
         wallet_credit_fn=wallet_credit_fn,
         send_message_fn=send_message_fn,
         get_admin_ids_fn=get_admin_ids_fn,
+        delivery_send_fn=delivery_send_fn,
     )
 
     telegram_ui: Optional[ExtensionTelegramUI] = None
@@ -98,6 +113,7 @@ def initialize_extensions(
             user_states=user_states if user_states is not None else {},
             save_user_state_fn=save_user_state_fn,
             format_currency_fn=format_currency_fn,
+            has_core_message_templates=has_core_message_templates,
         )
         telegram_ui.register_handlers()
 
