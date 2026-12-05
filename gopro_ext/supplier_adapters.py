@@ -12,7 +12,7 @@ import base64
 import json
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -50,6 +50,10 @@ class SupplierAPIError(Exception):
         self.insufficient_balance = insufficient_balance
         self.unavailable = unavailable
         self.raw_code = raw_code
+
+
+def is_nice_store(base_url: str) -> bool:
+    return urlsplit(base_url).hostname == "my-server-4511db.subhub.tr"
 
 
 def extract_json_path(payload: Any, path: Optional[str], default: Any = None) -> Any:
@@ -501,11 +505,13 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         ext_id = (
             extract_json_path(data, rm.get("external_order_id_path", "order_id"))
             or extract_json_path(data, "data.order_id")
+            or (extract_json_path(data, "data.order.id") if is_nice_store(self.base_url) else None)
             or extract_json_path(data, "id")
         )
         raw_status = str(
             extract_json_path(data, rm.get("status_path", "status"))
             or extract_json_path(data, "data.status")
+            or (extract_json_path(data, "data.order.status") if is_nice_store(self.base_url) else None)
             or "processing"
         ).lower()
         cost_val = extract_json_path(data, rm.get("cost_path", "cost"))
@@ -513,7 +519,9 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             cost_val = extract_json_path(data, "data.cost")
 
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
-        delivery = self._extract_delivery(data, delivery_path, bool(order_context.get("telegram_delivery")), creation=True)
+        delivery, delivery_issue = self._delivery_result(
+            data, delivery_path, bool(order_context.get("telegram_delivery")), creation=True,
+        )
 
         completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
         failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "unavailable", "insufficient_balance"])}
@@ -534,8 +542,49 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             "raw_status": raw_status,
             "cost": float(cost_val) if cost_val is not None else None,
             "delivery": delivery,
+            "delivery_issue": delivery_issue,
             "raw": data,
         }
+
+    def _delivery_result(
+        self, data: Any, configured_path: Optional[str], telegram: bool, *, creation: bool,
+    ) -> Tuple[Any, str]:
+        delivery = self._extract_delivery(data, configured_path, telegram, creation=creation)
+        if not telegram:
+            return delivery, ""
+
+        if is_nice_store(self.base_url):
+            # Consider only delivery-named fields, never forward an entire order envelope.
+            fields = (
+                "delivery", "delivery_data", "delivery_content", "delivery_text",
+                "delivered_data", "delivered_content", "credentials",
+            )
+            artifacts = ("activation_code", "activation_codes", "redeem_code", "license_key",
+                         "activation_link", "redeem_link", "invite_link", "download_link")
+            envelopes = ("", "data", "order", "data.order", "result", "data.result", "result.order")
+            original = delivery
+            if configured_path and configured_path.split(".")[-1] in ("data", "result", "order"):
+                delivery = None
+            if not delivery:
+                for envelope in envelopes:
+                    node = extract_json_path(data, envelope) if envelope else data
+                    if not isinstance(node, dict):
+                        continue
+                    for field in fields:
+                        if node.get(field):
+                            return node[field], ""
+                    selected = {field: node[field] for field in artifacts if node.get(field)}
+                    if selected:
+                        return selected, ""
+            if not delivery and original and configured_path:
+                return None, "مسار التسليم يشير إلى ظرف الطلب بالكامل، ولم نجد داخله حقل تسليم معروفاً."
+
+        if delivery is None:
+            issue = "حقل التسليم المضبوط غير موجود في رد المورد." if configured_path else "رد المورد لا يحتوي على حقل تسليم معروف."
+            return None, issue
+        if not delivery or (isinstance(delivery, str) and not delivery.strip()):
+            return None, "حقل التسليم موجود في رد المورد لكنه فارغ."
+        return delivery, ""
 
     @staticmethod
     def _extract_delivery(data: Any, configured_path: Optional[str], telegram: bool, *, creation: bool) -> Any:
@@ -562,10 +611,22 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         raw_status = str(
             extract_json_path(data, ep.get("status_path") or rm.get("status_path", "status"))
             or extract_json_path(data, "data.status")
+            or (extract_json_path(data, "data.order.status") if is_nice_store(self.base_url) else None)
             or "unknown"
         ).lower()
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
-        delivery = self._extract_delivery(data, delivery_path, bool(ctx.get("telegram_delivery")), creation=False)
+        if is_nice_store(self.base_url):
+            reported = next(
+                (extract_json_path(data, path) for path in ("order_id", "data.order_id", "order.id", "data.order.id")
+                 if extract_json_path(data, path) is not None),
+                None,
+            )
+            if reported is not None and str(reported) != str(external_order_id):
+                raise SupplierAPIError("مرجع الطلب في رد Nice Store لا يطابق المرجع المطلوب.",
+                                       raw_code="delivery_order_mismatch")
+        delivery, delivery_issue = self._delivery_result(
+            data, delivery_path, bool(ctx.get("telegram_delivery")), creation=False,
+        )
         cost_val = extract_json_path(data, rm.get("cost_path", "cost"))
 
         completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
@@ -590,6 +651,7 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
             ),
             "raw_status": raw_status,
             "delivery": delivery,
+            "delivery_issue": delivery_issue,
             "cost": float(cost_val) if cost_val is not None else None,
             "raw": data,
         }
