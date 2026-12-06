@@ -5970,6 +5970,7 @@ business_auto_reply = BusinessAutoReplyManager(
     settings_path=os.path.join(BASE_DIR, "business_connection.json"),
     allowed_owner_id=BUSINESS_OWNER_ID,
     enabled=BUSINESS_AUTO_REPLY_ENABLED,
+    notify_admin_fn=lambda notice: bot.send_message(ADMIN_ID, notice, parse_mode="HTML"),
 )
 business_auto_reply.register_handlers()
 
