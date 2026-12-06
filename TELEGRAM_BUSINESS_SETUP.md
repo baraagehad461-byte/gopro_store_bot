@@ -11,14 +11,14 @@
 - Does not create orders, accept payments, change prices, access order history, or modify the existing shop database.
 - Ignores group chats, bot senders, messages sent by the connected account owner, slash commands, and messages from any unapproved Business connection.
 
-## Required hosting environment variables
+## Existing bot configuration
 
-- `BOT_TOKEN`: a newly issued Telegram bot token. Do not put it in source code or commit it.
-- `ADMIN_ID`: existing numeric GoPro Store admin Telegram user ID.
-- `BUSINESS_OWNER_ID`: numeric Telegram user ID of the Business account that owns the store. Defaults to `ADMIN_ID`; set explicitly if they differ.
-- `BUSINESS_AUTO_REPLY_ENABLED`: set to `true` to enable replies or `false` to pause them without removing the connection.
+This integration preserves the existing `BOT_TOKEN` and `ADMIN_ID` configuration in `main.py`. It does not require a new token environment variable or a hosting-token change.
 
-The app now requires `BOT_TOKEN` to be present in the hosting environment and will stop at startup with a clear error if it is missing.
+Optional settings:
+
+- `BUSINESS_OWNER_ID`: numeric Telegram user ID of the Business account that owns the store. Defaults to `ADMIN_ID`; set explicitly only if they differ.
+- `BUSINESS_AUTO_REPLY_ENABLED`: set to `true` to enable replies or `false` to pause them without removing the connection. Defaults to enabled.
 
 ## One-time Telegram setup
 
@@ -31,7 +31,7 @@ The app now requires `BOT_TOKEN` to be present in the hosting environment and wi
 7. Enable **Reply to messages** only. This implementation does not need message-read, message-delete, or profile-edit permissions.
 8. Save the connection.
 
-Connect the Business account only after the new code is deployed. If the account was connected before this version was deployed, disconnect and reconnect it once so Telegram sends a fresh Business connection update.
+Connect the Business account after the new code is deployed. If the account was connected before this version was deployed, disconnect and reconnect it once so Telegram sends a fresh Business connection update.
 
 ## First test
 
@@ -60,14 +60,3 @@ The admin must have opened the normal GoPro Store bot at least once so Telegram 
 - Only the account whose numeric ID matches `BUSINESS_OWNER_ID` is accepted.
 - The customer-facing `retail_price` is shown; reseller and friend prices are never shown.
 - Order lookup, automatic checkout, photo/voice understanding, and AI-generated answers are intentionally out of scope for this first safe version.
-
-## Security action before deployment
-
-A bot token was found embedded in the previous source file. Treat that token as exposed:
-
-1. Revoke it and generate a new token using `@BotFather`.
-2. Put the new token in the VPS hosting environment as `BOT_TOKEN`.
-3. Confirm that the existing deployment has `ADMIN_ID` and any required `BUSINESS_OWNER_ID` environment variables.
-4. Only then deploy this branch.
-
-Never paste the new token into GitHub, source files, chat messages, or screenshots.
