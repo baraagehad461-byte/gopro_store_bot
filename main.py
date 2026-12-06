@@ -384,6 +384,30 @@ def update_store_data(new_data):
     with _store_lock:
         save_json_file(STORE_DATA_PATH, new_data)
 
+def rename_catalog_item(prod_key, pkg_id, new_name):
+    """Change only the display name, retaining existing product/package identifiers."""
+    name = (new_name or "").strip()
+    if not 2 <= len(name) <= 100 or not name.isprintable() or name.startswith("/"):
+        return False, "", "أرسل اسماً من 2 إلى 100 حرف في سطر واحد، أو /cancel للإلغاء."
+    with _store_lock:
+        # Read strictly: never replace an unreadable or missing live catalog.
+        with open(STORE_DATA_PATH, "r", encoding="utf-8") as stream:
+            store = json.load(stream)
+        prod = store.get(prod_key)
+        if prod is None:
+            return False, "", "المنتج غير موجود."
+        target, field = prod, "name"
+        if pkg_id is not None:
+            target = next((p for p in prod.get("packages", []) if p.get("id") == pkg_id), None)
+            if target is None:
+                return False, "", "الباقة غير موجودة."
+            field = "label"
+        previous = target.get(field, "")
+        if previous != name:
+            target[field] = name
+            update_store_data(store)
+        return True, previous, ""
+
 def get_package_description(pkg):
     """Return independent package description without falling back to product description."""
     if not pkg or not isinstance(pkg, dict):
@@ -2645,6 +2669,10 @@ def build_admin_main_keyboard():
         types.InlineKeyboardButton("✏️ تعديل وصف الباقة", callback_data="adm_edit_pkg_desc")
     )
     markup.add(
+        types.InlineKeyboardButton("✏️ تعديل اسم المنتج", callback_data="adm_rename_product"),
+        types.InlineKeyboardButton("✏️ تعديل اسم الباقة", callback_data="adm_rename_package"),
+    )
+    markup.add(
         types.InlineKeyboardButton("📢 إذاعة جماعية", callback_data="adm_broadcast")
     )
     markup.add(
@@ -3646,6 +3674,67 @@ def handle_adm_toggle_product_status(call):
     bot.answer_callback_query(call.id, "تم تحديث حالة المنتج")
     # Reuse the view handler to refresh the list
     handle_adm_toggle_products_view(call)
+
+# Catalog display-name editing (stable identifiers)
+@bot.callback_query_handler(func=lambda c: c.data in ("adm_rename_product", "adm_rename_package"))
+@safe_callback
+def handle_adm_rename_catalog(call):
+    uid = call.from_user.id
+    if not is_admin(uid):
+        bot.answer_callback_query(call.id, "غير مصرح لك.", show_alert=True)
+        return
+    admin_action_states.pop(uid, None)
+    package_mode = call.data == "adm_rename_package"
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for key, product in get_store_data().items():
+        prefix = "adm_rnp:" if package_mode else "adm_rn:"
+        markup.add(types.InlineKeyboardButton(str(product.get("name", key)), callback_data=prefix + key))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_back_to_main"))
+    bot.answer_callback_query(call.id)
+    safe_edit_message_text(call, "✏️ اختر المنتج الذي يحتوي على الباقة:" if package_mode else "✏️ اختر المنتج المراد تعديل اسمه:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rnp:"))
+@safe_callback
+def handle_adm_rename_packages(call):
+    uid = call.from_user.id
+    if not is_admin(uid):
+        bot.answer_callback_query(call.id, "غير مصرح لك.", show_alert=True)
+        return
+    admin_action_states.pop(uid, None)
+    key = call.data.split(":", 1)[1]
+    product = get_store_data().get(key)
+    if product is None:
+        bot.answer_callback_query(call.id, "المنتج غير موجود.", show_alert=True)
+        return
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for pkg in product.get("packages", []):
+        markup.add(types.InlineKeyboardButton(str(pkg.get("label", pkg["id"])), callback_data=f"adm_rn:{key}:{pkg['id']}"))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_rename_package"))
+    bot.answer_callback_query(call.id)
+    safe_edit_message_text(call, f"✏️ اختر الباقة من <b>{html.escape(str(product.get('name', key)))}</b>:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rn:"))
+@safe_callback
+def handle_adm_rename_prompt(call):
+    uid = call.from_user.id
+    if not is_admin(uid) or call.message.chat.type != "private":
+        bot.answer_callback_query(call.id, "استخدم لوحة الإدارة في المحادثة الخاصة.", show_alert=True)
+        return
+    parts = call.data.split(":", 2)
+    key = parts[1]
+    pkg_id = parts[2] if len(parts) == 3 else None
+    product = get_store_data().get(key)
+    if product is None:
+        bot.answer_callback_query(call.id, "المنتج غير موجود.", show_alert=True)
+        return
+    target = product if pkg_id is None else next((p for p in product.get("packages", []) if p.get("id") == pkg_id), None)
+    if target is None:
+        bot.answer_callback_query(call.id, "الباقة غير موجودة.", show_alert=True)
+        return
+    label = target.get("name" if pkg_id is None else "label", "")
+    admin_action_states[uid] = {"action": "rename_catalog_item", "prod_key": key, "pkg_id": pkg_id}
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, f"✏️ الاسم الحالي: <b>{html.escape(str(label))}</b>\n\nأرسل الاسم الجديد فقط (2–100 حرف)، أو /cancel للإلغاء.")
 
 # 7.1 Product Description Editing
 @bot.callback_query_handler(func=lambda c: c.data == "adm_edit_descriptions")
@@ -4743,6 +4832,24 @@ def handle_admin_text_inputs(message):
 
     action = state.get("action")
     text = (message.text or "").strip()
+
+    if action == "rename_catalog_item":
+        if message.chat.type != "private":
+            return
+        if not 2 <= len(text) <= 100 or not text.isprintable() or text.startswith("/"):
+            bot.reply_to(message, "⚠️ أرسل اسماً من 2 إلى 100 حرف في سطر واحد، أو /cancel للإلغاء.")
+            return
+        try:
+            ok, previous, error = rename_catalog_item(state["prod_key"], state.get("pkg_id"), text)
+        except (OSError, ValueError, TypeError, AttributeError):
+            bot.reply_to(message, "⚠️ تعذر قراءة أو حفظ بيانات المتجر بأمان. لم يتم تأكيد التعديل.")
+            return
+        admin_action_states.pop(admin_id, None)
+        if not ok:
+            bot.reply_to(message, error)
+            return
+        bot.reply_to(message, f"✅ تم تعديل الاسم بنجاح!\n\nالاسم السابق: <b>{html.escape(str(previous))}</b>\nالاسم الجديد: <b>{html.escape(text)}</b>\n\nلم تتغير الأسعار أو المعرّفات أو الربط بالمورد.")
+        return
 
     if action == "set_role":
         target_role = state["target_role"]
