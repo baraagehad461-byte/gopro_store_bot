@@ -31,6 +31,7 @@ import telebot
 from telebot import types
 from button_styles import inline_button, reply_button, delivery_copy_markup
 from rich_text import capture, rich_suffix
+from gopro_ext.announcements import AnnouncementManager
 
 try:
     from keep_alive import keep_alive
@@ -595,7 +596,7 @@ def remove_existing_admin(user_id):
     return True, "تم حذف المشرف بنجاح."
 
 # ================= Mandatory Channel / Group Subscription =================
-REQUIRED_CHANNEL = "@gopro_store_channel"
+REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@gopro_store_channel")
 REQUIRED_CHANNEL_URL = "https://t.me/gopro_store_channel"
 SUBSCRIPTION_CHECK_UNAVAILABLE = "⚠️ تعذّر التحقق من الاشتراك عبر تيليجرام حالياً. حاول مرة أخرى بعد قليل."
 PUBLIC_START_SECTIONS = frozenset(("referrals", "rewards"))
@@ -1136,6 +1137,35 @@ def handle_start(message):
         bot.send_message(message.chat.id, SUBSCRIPTION_CHECK_UNAVAILABLE, reply_markup=get_force_join_markup())
         return
     verify_pending_referral(user_id)
+    if payload == "api":
+        if _ext is not None and _ext.telegram_ui is not None:
+            _ext.telegram_ui.show_customer_api_menu(message.chat.id, user_id)
+        else:
+            bot.send_message(message.chat.id, "⚠️ قسم API غير متاح مؤقتاً.")
+        return
+    if payload.startswith("shop_"):
+        if message.chat.type != "private":
+            bot.reply_to(message, "افتح المحادثة الخاصة بالبوت لشراء المنتج.")
+            return
+        product_key = payload[len("shop_"):]
+        product = (get_store_data() or {}).get(product_key)
+        if not product or not product.get("available", True):
+            bot.send_message(message.chat.id, "⚠️ هذا المنتج غير متاح حالياً.")
+            return
+        description = (
+            f"<b>{product.get('name', product_key)}</b>\n\n"
+            f"{product.get('description_html', product.get('description', ''))}\n\n"
+            "👇 اختر الباقة المناسبة:"
+        )
+        markup = build_subcategories_or_packages_keyboard(product_key, user_id)
+        if product.get("photo"):
+            try:
+                bot.send_photo(message.chat.id, product["photo"], caption=description, reply_markup=markup)
+            except Exception:
+                bot.send_message(message.chat.id, description, reply_markup=markup)
+        else:
+            bot.send_message(message.chat.id, description, reply_markup=markup)
+        return
     name = message.from_user.first_name or "عزيزنا العميل"
     role = get_user_role(user_id)
     
@@ -2219,6 +2249,9 @@ def handle_text_messages(message):
     track_user_activity(message.from_user)
     text = (message.text or "").strip()
 
+    if is_admin(user_id) and handle_announcement_admin_text(message, text):
+        return
+
     if text.startswith("/wallet"):
         handle_my_wallet(message)
         return
@@ -2744,6 +2777,12 @@ def handle_admin_accept(call):
         except Exception as ext_err:
             print(f"Error in extension post-acceptance fulfillment: {ext_err}")
 
+    # إعلان الشراء الناجح للقناة والجروب بدون أي بيانات شخصية للعميل.
+    try:
+        announcements.announce_purchase(dict(row))
+    except Exception as announcement_err:
+        print(f"Purchase announcement failed safely: {announcement_err}")
+
     # إظهار تنبيه Popup فوري للأدمن
     bot.answer_callback_query(
         call.id, 
@@ -2839,7 +2878,8 @@ def build_admin_main_keyboard():
         types.InlineKeyboardButton("✏️ تعديل اسم الباقة", callback_data="adm_rename_package"),
     )
     markup.add(
-        types.InlineKeyboardButton("📢 إذاعة جماعية", callback_data="adm_broadcast")
+        types.InlineKeyboardButton("📢 إذاعة جماعية", callback_data="adm_broadcast"),
+        types.InlineKeyboardButton("📣 مركز الإعلانات", callback_data="ann_center")
     )
     markup.add(
         types.InlineKeyboardButton("➕ إضافة منتج جديد", callback_data="adm_add_product"),
@@ -5551,6 +5591,14 @@ def _ext_send_message(chat_id, text, reply_markup=None):
 def _ext_wallet_credit(user_id, amount, description, order_ref):
     return add_wallet_transaction(user_id, "referral_reward", amount, description, order_ref=order_ref)
 
+announcements = AnnouncementManager(
+    bot=bot,
+    get_store_data_fn=get_store_data,
+    group_chat_id=REQUIRED_GROUP,
+    channel_chat_id=REQUIRED_CHANNEL,
+    settings_path=os.path.join(BASE_DIR, "announcement_settings.json"),
+)
+
 def setup_extensions():
     global _ext
     try:
@@ -5572,6 +5620,7 @@ def setup_extensions():
             save_user_state_fn=save_db_user_state,
             format_currency_fn=format_currency,
             legacy_db_path=DB_PATH,
+            announce_topup_fn=announcements.announce_topup,
         )
         return _ext
     except Exception as ext_init_err:
@@ -5588,6 +5637,7 @@ if __name__ == "__main__":
     print(f"👑 Admin ID: {ADMIN_ID}")
     print(f"💰 Vodafone Cash: {VODAFONE_CASH}")
     print("=" * 60)
+    announcements.start_scheduler()
     if _ext is not None:
         _ext.reconciler.start()
         keep_alive(api_service=_ext.exported_api)
