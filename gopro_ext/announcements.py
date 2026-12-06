@@ -46,6 +46,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
             "🎁 الباقة المحددة: <b>{package_name}</b>\n"
             "📦 الكمية: <b>{quantity}</b>\n"
             "💰 قيمة الطلب: <b>{amount}</b>\n\n"
+            "📝 <b>عن المنتج:</b>\n{product_description}\n\n"
             "✨ <b>مميزات وتفاصيل الباقة:</b>\n{package_description}\n"
             "⏳ مدة الاشتراك: <b>{package_duration}</b>\n"
             "🛡️ الضمان: <b>{package_warranty}</b>\n"
@@ -355,7 +356,7 @@ class AnnouncementManager:
         return {
             "product_name": product.get("name") or product_key,
             "product_description": product_description or "لم تُضف تفاصيل ومميزات المنتج بعد.",
-            "packages_summary": "\n\n".join(package_lines) if package_lines else "لا توجد باقات متاحة حالياً.",
+            "packages_summary": "\n\n".join(package_lines) if package_lines else f"💰 السعر: {price}\nلا توجد باقات منفصلة لهذا المنتج.",
             "price": price,
             "availability": "متوفر الآن",
         }
