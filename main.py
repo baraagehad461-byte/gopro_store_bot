@@ -27,7 +27,7 @@ from decimal import Decimal, InvalidOperation
 
 import telebot
 from telebot import types
-from button_styles import inline_button, reply_button
+from button_styles import inline_button, reply_button, delivery_copy_markup
 from rich_text import capture, rich_suffix
 
 try:
@@ -1309,45 +1309,153 @@ def handle_refresh_wallet(call):
     safe_edit_message_text(call, text, reply_markup=markup)
     bot.answer_callback_query(call.id, "تم تحديث الرصيد!")
 
+# Customer purchase history: read-only, owner-scoped and paginated.
+_HISTORY_PAGE_SIZE = 8
+_HISTORY_STATUS = {"awaiting_admin": "⏳ قيد المراجعة", "accepted": "✅ تم قبول الدفع", "rejected": "❌ مرفوض"}
+_HISTORY_EXEC = {"completed": "✅ مكتمل", "awaiting_delivery": "⏳ بانتظار بيانات التسليم",
+                 "delivery_ready": "📦 جاهز للتسليم", "delivery_failed": "⚠️ تعذر التسليم",
+                 "delivery_uncertain": "⚠️ يحتاج مراجعة", "failed": "❌ فشل التنفيذ",
+                 "refunded": "↩️ مسترد", "cancelled": "🚫 ملغي"}
+
+def _history_extension_order(row, user_id):
+    if _ext is None:
+        return None
+    with _ext.storage.connection() as conn:
+        item = conn.execute(
+            "SELECT * FROM api_orders WHERE legacy_request_id = ? AND customer_user_id = ? "
+            "AND source = 'telegram' ORDER BY id DESC LIMIT 1",
+            (row["id"], user_id),
+        ).fetchone()
+    return dict(item) if item else None
+
+def _history_date(value):
+    return str(value or "غير متاح")[:16].replace("T", " ")
+
+def _history_status(row, ext):
+    if row["status"] != "accepted" or not ext:
+        return _HISTORY_STATUS.get(row["status"], str(row["status"]))
+    return _HISTORY_EXEC.get(ext["order_status"], "⏳ قيد التنفيذ")
+
+def show_purchase_history(chat_id, user_id, page=0, call=None):
+    page = max(0, page)
+    with database_connection() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM payment_requests WHERE user_id = ? AND status IN ('awaiting_admin','accepted','rejected')",
+            (user_id,),
+        ).fetchone()[0]
+        last_page = max(0, (total - 1) // _HISTORY_PAGE_SIZE)
+        page = min(page, last_page)
+        rows = conn.execute(
+            "SELECT * FROM payment_requests WHERE user_id = ? AND status IN ('awaiting_admin','accepted','rejected') "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (user_id, _HISTORY_PAGE_SIZE, page * _HISTORY_PAGE_SIZE),
+        ).fetchall()
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for row in rows:
+        ext = _history_extension_order(row, user_id)
+        status = _history_status(row, ext)
+        icon = status.split()[0]
+        style = "success" if icon == "✅" else ("danger" if icon == "❌" else "primary")
+        name = str(row["package_name"] or row["product_key"])[:36]
+        label = f"{icon} {name} | {row['total_amount']} | {str(row['created_at'] or '')[:10]}"
+        markup.add(inline_button(label, style, callback_data=f"hist_detail:{row['id']}:{page}"))
+    nav = []
+    if page:
+        nav.append(types.InlineKeyboardButton("⬅️ السابق", callback_data=f"hist_page:{page-1}"))
+    if page < last_page:
+        nav.append(types.InlineKeyboardButton("التالي ➡️", callback_data=f"hist_page:{page+1}"))
+    if nav:
+        markup.row(*nav)
+    markup.add(types.InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cust_free_main"))
+    text = (f"📦 <b>سجل مشترياتي</b>\n\nإجمالي الطلبات: <b>{total}</b>\n"
+            f"الصفحة {page+1}/{last_page+1}\n\n"
+            + ("👇 اختر طلباً لعرض تفاصيله وبيانات تسليمه." if rows else "لا توجد مشتريات مسجلة حالياً."))
+    if call:
+        safe_edit_message_text(call, text, reply_markup=markup)
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup)
+
 @bot.message_handler(func=lambda msg: msg.text == "📦 سجل مشترياتي")
 def handle_my_orders(message):
     user_id = message.from_user.id
-    if not require_subscription(user_id, message.chat.id):
+    if message.chat.type != "private":
+        bot.reply_to(message, "افتح المحادثة الخاصة لعرض مشترياتك.")
         return
+    if require_subscription(user_id, message.chat.id):
+        show_purchase_history(message.chat.id, user_id)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("hist_page:"))
+@safe_callback
+def handle_history_page(call):
+    if call.message.chat.type != "private":
+        bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
+        return
+    page = call.data.split(":", 1)[1]
+    if not page.isdigit() or len(page) > 8:
+        return
+    bot.answer_callback_query(call.id)
+    show_purchase_history(call.message.chat.id, call.from_user.id, int(page), call=call)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("hist_detail:"))
+@safe_callback
+def handle_history_detail(call):
+    if call.message.chat.type != "private":
+        bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3 or not all(p.isdigit() and len(p) <= 18 for p in parts[1:]):
+        return
+    uid = call.from_user.id
     with database_connection() as conn:
-        orders = conn.execute("""
-            SELECT * FROM payment_requests
-            WHERE user_id = ? AND status IN ('awaiting_admin', 'accepted', 'rejected')
-            ORDER BY id DESC LIMIT 15
-        """, (user_id,)).fetchall()
-
-    if not orders:
-        bot.send_message(
-            message.chat.id,
-            "📦 <b>سجل مشترياتك فارغ حالياً.</b>\n\nتصفح المنتجات واختر باقتك المفضلة لبدء أول طلب!"
-        )
+        row = conn.execute(
+            "SELECT * FROM payment_requests WHERE id = ? AND user_id = ? "
+            "AND status IN ('awaiting_admin','accepted','rejected')", (int(parts[1]), uid)
+        ).fetchone()
+    if row is None:
+        bot.answer_callback_query(call.id, "الطلب غير متاح.", show_alert=True)
         return
-
-    text = "📋 <b>سجل طلباتك ومشترياتك السابقة:</b>\n\n"
-    status_map = {
-        "awaiting_admin": "⏳ قيد المراجعة والتأكيد",
-        "accepted": "✅ تم القبول والتفعيل",
-        "rejected": "❌ تم الرفض"
-    }
-    for ord_row in orders:
-        st_text = status_map.get(ord_row["status"], ord_row["status"])
-        email_line = f"📧 الإيميل: <code>{ord_row['customer_email']}</code>\n" if ord_row["customer_email"] else ""
-        date_str = ord_row["created_at"][:16].replace("T", " ")
-        text += (
-            f"🔹 <b>طلب رقم:</b> <code>#{ord_row['order_ref'] or ord_row['id']}</code>\n"
-            f"🛍 <b>المنتج:</b> {ord_row['product_key']} ({ord_row['package_name'] or 'باقة عامة'})\n"
-            f"🔢 <b>الكمية:</b> {ord_row['quantity']} | 💰 <b>الإجمالي:</b> {ord_row['total_amount']}\n"
-            f"{email_line}"
-            f"📌 <b>الحالة:</b> <b>{st_text}</b>\n"
-            f"📅 <b>التاريخ:</b> {date_str}\n"
-            "---------------------------\n"
-        )
-    bot.send_message(message.chat.id, text)
+    ext = _history_extension_order(row, uid)
+    esc = lambda value: html.escape(str(value if value is not None else "—"))
+    product = (ext.get("product_name") if ext else None) or row["product_key"]
+    package = row["package_name"] or (ext.get("package_name") if ext else None) or "باقة عامة"
+    lines = ["📦 <b>تفاصيل طلبك</b>", "━━━━━━━━━━━━━━━━━━━",
+             f"🔢 رقم الطلب: <code>#{esc(row['order_ref'] or row['id'])}</code>",
+             f"🛍 المنتج: <b>{esc(product)}</b>",
+             f"📦 الباقة: {esc(package)}",
+             f"🔢 الكمية: {esc(row['quantity'])}",
+             f"💰 الإجمالي: <b>{esc(row['total_amount'])}</b>",
+             f"📌 الحالة: <b>{esc(_history_status(row, ext))}</b>",
+             f"📅 تاريخ الطلب (كما هو مسجل): {esc(_history_date(row['created_at']))}"]
+    if row["customer_email"]:
+        lines.append(f"📧 البريد: <code>{esc(row['customer_email'])}</code>")
+    delivery = ""
+    if row["status"] == "accepted" and ext and ext["order_status"] == "completed":
+        if ext.get("completed_at"):
+            lines.append(f"✅ تاريخ التسليم (كما هو مسجل): {esc(_history_date(ext['completed_at']))}")
+        try:
+            payload = json.loads(ext.get("delivery_payload_json") or "{}")
+            if isinstance(payload, dict) and payload.get("nice_delivery") is True:
+                delivery, _ = _ext.fulfillment._supplier_delivery_text(payload.get("result"))
+            else:
+                delivery = _ext.fulfillment._delivery_text(payload)
+        except (ValueError, TypeError):
+            delivery = ""
+    if delivery:
+        lines.append("📋 <b>بيانات التسليم المحفوظة:</b>\n<code>" + esc(delivery) + "</code>")
+    elif row["status"] == "accepted":
+        lines.append("ℹ️ لا توجد بيانات تسليم محفوظة قابلة للعرض لهذا الطلب حالياً.")
+    markup = delivery_copy_markup(delivery) if delivery else None
+    if markup is None:
+        markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("🔙 رجوع لسجل مشترياتي", callback_data=f"hist_page:{int(parts[2])}"))
+    markup.add(types.InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="cust_free_main"))
+    bot.answer_callback_query(call.id)
+    # Send a separate protected message rather than editing an unprotected list
+    # when revealing private delivery credentials.
+    if delivery:
+        bot.send_message(call.message.chat.id, "\n\n".join(lines), reply_markup=markup, protect_content=True)
+    else:
+        safe_edit_message_text(call, "\n\n".join(lines), reply_markup=markup)
 
 
 # ================= Callback Query: Check Group Subscription =================
@@ -4088,8 +4196,11 @@ def handle_adm_send_user_alert_prompt(call):
 @bot.callback_query_handler(func=lambda c: c.data == "btn_my_orders")
 @safe_callback
 def handle_notification_my_orders(call):
-    handle_my_orders(call.message)
+    if call.message.chat.type != "private":
+        bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
+        return
     bot.answer_callback_query(call.id)
+    show_purchase_history(call.message.chat.id, call.from_user.id)
 
 # ================= Unavailable Package Handler =================
 @bot.callback_query_handler(func=lambda c: c.data.startswith("pkg_unavailable_"))
