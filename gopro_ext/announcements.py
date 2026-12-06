@@ -502,7 +502,9 @@ class AnnouncementManager:
         store = self.get_store_data_fn() or {}
         product_key = str(order.get("product_key") or "")
         product = store.get(product_key, {}) if isinstance(store, dict) else {}
-        packages = product.get("packages") if isinstance(product, dict) else []
+        if not isinstance(product, dict):
+            product = {}
+        packages = product.get("packages") or []
         packages = [item for item in (packages or []) if isinstance(item, dict)]
         package_key = str(order.get("package_key") or order.get("package_id") or "").strip()
         package_name_from_order = str(order.get("package_name") or "").strip()
