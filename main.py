@@ -41,9 +41,7 @@ except ImportError:
         pass
 
 # ================= Configuration =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is required. Configure it in the hosting environment.")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8891794386:AAGsDFvqhE-2OogWcbXDKhKQYnwTdB5Okho")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5152178321"))
 VODAFONE_CASH = os.getenv("VODAFONE_CASH", "01060348550")
 SUPPORT_WHATSAPP = "01220146907"
