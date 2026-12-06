@@ -84,6 +84,7 @@ class AnnouncementManagerTests(unittest.TestCase):
         text = self.bot.messages[0][1]
         self.assertIn("Plus", text)
         self.assertNotIn("اسم عام غير دقيق", text)
+        self.assertIn("تلخيص الملفات", text)
         self.assertIn("استخدام نماذج متقدمة", text)
         self.assertIn("مدة الاشتراك", text)
         self.assertIn("ضمان شهر", text)
