@@ -331,20 +331,26 @@ class AnnouncementManager:
         description = str(product.get("description") or "تواصل معنا لمعرفة تفاصيل المنتج ومميزاته.").strip()
         packages = self._available_packages(product)
         lines = [
-            "🌟 <b>اكتشف منتجاً جديداً في GoPro Store</b> 🌟",
+            "🌟 <b>اكتشف منتجاً مميزاً في GoPro Store</b> 🌟",
             "",
             f"🛍️ <b>{html.escape(str(product.get('name') or product_key))}</b>",
             "",
             "📝 <b>تفاصيل ومميزات المنتج:</b>",
-            html.escape(description[:1800]),
+            html.escape(description[:1100]),
             "",
-            "📦 <b>الباقات والأسعار المتاحة:</b>",
+            "📦 <b>الباقات والأسعار والتفاصيل:</b>",
         ]
         if packages:
-            for package in packages[:10]:
+            for package in packages[:8]:
                 label = html.escape(str(package.get("label") or package.get("name") or "باقة"))
                 price = html.escape(str(package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"))
-                lines.append(f"🔹 {label} — <b>{price}</b>")
+                lines.append(f"🔹 <b>{label}</b> — <b>{price}</b>")
+                package_description = str(package.get("desc") or package.get("description") or "").strip()
+                if package_description:
+                    lines.append(f"   {html.escape(package_description[:180])}")
+                warranty = package.get("warranty") or package.get("guarantee")
+                if warranty:
+                    lines.append(f"   🛡️ الضمان: {html.escape(str(warranty))}")
         else:
             price = product.get("retail_price") or product.get("price")
             lines.append(f"🔹 السعر: <b>{html.escape(str(price or 'يُحدد عند الطلب'))}</b>")

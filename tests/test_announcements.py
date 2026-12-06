@@ -81,13 +81,15 @@ class AnnouncementManagerTests(unittest.TestCase):
 
     def test_detailed_product_ad_includes_live_description_and_package_prices(self):
         self.store["chatgpt"]["description"] = "وصف محدث للمنتج"
+        self.store["chatgpt"]["packages"][0]["desc"] = "تفاصيل الباقة والضمان"
         self.store["chatgpt"]["packages"][0]["retail_price"] = "275 جنيه"
         results = self.manager.announce_product_details("chatgpt")
         self.assertEqual([item["target"] for item in results], ["group", "channel"])
         text = self.bot.messages[0][1]
         self.assertIn("وصف محدث للمنتج", text)
         self.assertIn("275 جنيه", text)
-        self.assertIn("الباقات والأسعار المتاحة", text)
+        self.assertIn("الباقات والأسعار والتفاصيل", text)
+        self.assertIn("تفاصيل الباقة والضمان", text)
 
     def test_package_ad_includes_selected_package_details_and_current_price(self):
         self.store["chatgpt"]["packages"][0]["desc"] = "ضمان شهر وتفعيل فوري"
