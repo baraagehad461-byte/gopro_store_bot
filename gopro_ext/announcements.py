@@ -153,7 +153,8 @@ class AnnouncementManager:
         def change(settings: Dict[str, Any]) -> None:
             keys = list(settings.get("selected_product_keys") or [])
             if settings.get("product_selection_mode") != "selected":
-                keys = []
+                store = self.get_store_data_fn() or {}
+                keys = list(store.keys())
                 settings["product_selection_mode"] = "selected"
             if selected and product_key not in keys:
                 keys.append(product_key)
