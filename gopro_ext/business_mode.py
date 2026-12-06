@@ -348,12 +348,12 @@ class BusinessAutoReplyManager:
         first_name = html.escape(str(_field(sender, "first_name", "") or "عميل"))
         username = str(_field(sender, "username", "") or "").strip()
         chat_id = _field(_field(message, "chat"), "id")
-        username_line = f"\\n👤 الحساب: @{html.escape(username)}" if username else ""
+        username_line = f"\n👤 الحساب: @{html.escape(username)}" if username else ""
         notice = (
-            "🆘 <b>طلب تدخل بشري — GoPro Store</b>\\n\\n"
-            f"👤 العميل: <b>{first_name}</b>{username_line}\\n"
-            f"🆔 معرف المحادثة: <code>{html.escape(str(chat_id))}</code>\\n"
-            f"💬 الرسالة: {html.escape(str(customer_text)[:500])}\\n\\n"
+            "🆘 <b>طلب تدخل بشري — GoPro Store</b>\n\n"
+            f"👤 العميل: <b>{first_name}</b>{username_line}\n"
+            f"🆔 معرف المحادثة: <code>{html.escape(str(chat_id))}</code>\n"
+            f"💬 الرسالة: {html.escape(str(customer_text)[:500])}\n\n"
             "افتح محادثة Telegram Business مع العميل للمتابعة."
         )
         try:
