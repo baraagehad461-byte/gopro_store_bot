@@ -28,6 +28,7 @@ from decimal import Decimal, InvalidOperation
 import telebot
 from telebot import types
 from button_styles import inline_button, reply_button
+from rich_text import capture, rich_suffix
 
 try:
     from keep_alive import keep_alive
@@ -414,7 +415,7 @@ def get_package_description(pkg):
         return ""
     return (pkg.get("desc") or pkg.get("description") or "").strip()
 
-def set_package_description(prod_key, pkg_id, new_desc, *, store_loader=None, store_saver=None):
+def set_package_description(prod_key, pkg_id, new_desc, *, store_loader=None, store_saver=None, rich_html=None):
     """Add, update, or remove a single package's description independently without altering product description."""
     loader = store_loader or get_store_data
     saver = store_saver or update_store_data
@@ -432,6 +433,10 @@ def set_package_description(prod_key, pkg_id, new_desc, *, store_loader=None, st
     else:
         pkg["desc"] = ""
         pkg.pop("description", None)
+    if cleaned and rich_html is not None:
+        pkg["description_html"] = rich_html
+    else:
+        pkg.pop("description_html", None)
     saver(store)
     return True, prod, pkg, ""
 
@@ -1429,7 +1434,7 @@ def handle_product_click(call):
         if subcategories:
             desc = (
                 f"<b>{prod['name']}</b>\n\n"
-                f"{prod.get('description', '')}\n\n"
+                f"{prod.get('description_html', prod.get('description', ''))}\n\n"
                 "👇 اختر القسم المطلوب:"
             )
             markup = build_subcategories_or_packages_keyboard(prod_key, user_id)
@@ -1449,7 +1454,7 @@ def handle_product_click(call):
         # Product has direct packages
         desc = (
             f"<b>{prod['name']}</b>\n\n"
-            f"{prod.get('description', '')}\n\n"
+            f"{prod.get('description_html', prod.get('description', ''))}\n\n"
             "👇 اختر الباقة المناسبة:"
         )
         markup = build_subcategories_or_packages_keyboard(prod_key, user_id)
@@ -1545,7 +1550,7 @@ def handle_package_view(call):
         cashback_notice = f"\n🎁 <b>كاش باك فوري:</b> {format_currency(cashback_amt)} يُضاف لمحفظتك بعد تأكيد الطلب!\n" if (cashback_amt > Decimal("0") and role == "customer") else ""
 
         pkg_desc = get_package_description(pkg)
-        pkg_desc_block = f"📝 <b>الوصف والضمان:</b>\n{html.escape(pkg_desc)}\n" if pkg_desc else ""
+        pkg_desc_block = f"📝 <b>الوصف والضمان:</b>\n{pkg.get('description_html', html.escape(pkg_desc))}\n" if pkg_desc else ""
 
         caption = (
             f"🛍 <b>{prod.get('name', '')}</b>\n"
@@ -1936,7 +1941,7 @@ def handle_receipt_photo(message):
     if admin_state and admin_state.get("action") in ("broadcast_text", "broadcast_photo") and is_admin(user_id):
         admin_action_states.pop(user_id, None)
         photo_id = message.photo[-1].file_id
-        caption = message.caption or ""
+        caption = capture(message, caption=True)
 
         # Get all user IDs from database
         user_ids = set()
@@ -1982,6 +1987,7 @@ def handle_receipt_photo(message):
             "available": True,
             "photo": photo_id,
             "description": description,
+            "description_html": admin_state.get("description_html", html.escape(description)),
             "packages": []
         }
         update_store_data(store)
@@ -3781,7 +3787,7 @@ def handle_adm_edit_desc_prompt(call):
         bot.answer_callback_query(call.id, "المنتج غير موجود.", show_alert=True)
         return
     admin_action_states[call.from_user.id] = {"action": "edit_description", "prod_key": prod_key}
-    current_desc = prod.get("description", "بدون وصف")
+    current_desc = prod.get("description_html", prod.get("description", "بدون وصف"))
     bot.send_message(
         call.message.chat.id,
         f"✏️ <b>تعديل وصف المنتج:</b> <b>{prod['name']}</b>\n\n"
@@ -3869,7 +3875,7 @@ def handle_adm_edit_pkg_desc_prompt(call):
         "pkg_id": pkg_id,
     }
     current_desc = get_package_description(pkg)
-    current_display = html.escape(current_desc) if current_desc else "<i>لا يوجد وصف مخصص لهذه الباقة حالياً.</i>"
+    current_display = pkg.get('description_html', html.escape(current_desc)) if current_desc else "<i>لا يوجد وصف مخصص لهذه الباقة حالياً.</i>"
 
     markup = types.InlineKeyboardMarkup(row_width=2)
     if current_desc:
@@ -5035,11 +5041,12 @@ def handle_admin_text_inputs(message):
             return
 
         prod["description"] = new_desc
+        prod["description_html"] = capture(message)
         update_store_data(store)
         bot.reply_to(
             message,
             f"✅ تم تحديث وصف المنتج <b>{prod['name']}</b> بنجاح!\n\n"
-            f"📝 <b>الوصف الجديد:</b>\n{new_desc}"
+            f"📝 <b>الوصف الجديد:</b>\n{prod['description_html']}"
         )
         return
 
@@ -5049,7 +5056,7 @@ def handle_admin_text_inputs(message):
         admin_action_states.pop(admin_id, None)
 
         new_desc = "" if text.lower() == "/clear" else text
-        ok, prod, pkg, err = set_package_description(prod_key, pkg_id, new_desc)
+        ok, prod, pkg, err = set_package_description(prod_key, pkg_id, new_desc, rich_html=capture(message) if new_desc else None)
         if not ok:
             bot.reply_to(message, f"⚠️ {err}")
             return
@@ -5063,7 +5070,7 @@ def handle_admin_text_inputs(message):
                 f"✅ <b>تم تحديث وصف الباقة بنجاح!</b>\n\n"
                 f"🛍 <b>المنتج:</b> {html.escape(prod.get('name', prod_key))}\n"
                 f"📦 <b>الباقة:</b> {html.escape(pkg.get('label', pkg_id))}\n\n"
-                f"📝 <b>الوصف الجديد:</b>\n{html.escape(new_desc)}",
+                f"📝 <b>الوصف الجديد:</b>\n{pkg.get('description_html', html.escape(new_desc))}",
                 reply_markup=markup,
             )
         else:
@@ -5145,7 +5152,7 @@ def handle_admin_text_inputs(message):
         target_uid = int(target_uid_str)
         formatted_alert = (
             "🔔 <b>إشعار رسمي من إدارة المتجر:</b>\n\n"
-            f"{msg_content}\n\n"
+            f"{rich_suffix(message)}\n\n"
             "💬 للتواصل أو الاستفسار: @gopro_store_team"
         )
         sent = send_instant_notification(target_uid, formatted_alert, notification_type="admin_direct_message", loud=True)
@@ -5177,7 +5184,7 @@ def handle_admin_text_inputs(message):
         failed_count = 0
         for uid in user_ids:
             try:
-                bot.send_message(uid, text, parse_mode="HTML")
+                bot.send_message(uid, capture(message), parse_mode="HTML")
                 sent_count += 1
             except Exception:
                 failed_count += 1
@@ -5239,7 +5246,8 @@ def handle_admin_text_inputs(message):
             "action": "add_product_photo",
             "product_name": product_name,
             "product_key": product_key,
-            "description": text
+            "description": text,
+            "description_html": capture(message)
         }
         bot.reply_to(
             message,
@@ -5263,6 +5271,7 @@ def handle_admin_text_inputs(message):
                 "available": True,
                 "photo": "",
                 "description": description,
+                "description_html": state.get("description_html", html.escape(description)),
                 "packages": []
             }
             update_store_data(store)
@@ -5368,7 +5377,8 @@ def handle_admin_text_inputs(message):
             f"💼 سعر التاجر: <b>{reseller_price}</b>\n"
             f"🤝 سعر الصديق: <b>{friend_price}</b>\n"
             f"🎁 كاش باك الباقة: <b>{cashback_val}</b>\n\n"
-            f"📊 إجمالي باقات المنتج: <b>{len(prod['packages'])}</b>"
+            f"📊 إجمالي باقات المنتج: <b>{len(prod['packages'])}</b>\n\nيمكنك إضافة وصف من الزر أدناه.",
+            reply_markup=types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("✏️ إضافة وصف الباقة", callback_data=f"adm_pkg_desc_pick:{prod_key}:{tier_id}"))
         )
         return
 

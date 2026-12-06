@@ -216,6 +216,11 @@ class FulfillmentEngine:
             package_name=order["package_name"] or order["local_package_id"],
             price=order["selling_price"], delivery_data=delivery_text,
         )
+        if isinstance(payload, dict) and set(payload) == {"result"}:
+            rich = self.storage.get_meta(f"manual_delivery_html.{order_id}")
+            escaped = html.escape(delivery_text)
+            if rich and f"<code>{escaped}</code>" in message:
+                message = message.replace(f"<code>{escaped}</code>", rich, 1)
         try:
             if self.delivery_send_with_copy_fn is not None:
                 result = self.delivery_send_with_copy_fn(expected_user, message, delivery_text)
@@ -1684,7 +1689,7 @@ class FulfillmentEngine:
             )
         return {"ok": True, "status": order["order_status"], "message": f"حالة المورد الحالية: {norm}"}
 
-    def admin_resolve_manual_delivery(self, order_id: int, admin_id: Any, delivery_text: str) -> Dict[str, Any]:
+    def admin_resolve_manual_delivery(self, order_id: int, admin_id: Any, delivery_text: str, *, delivery_html=None) -> Dict[str, Any]:
         order = self.get_order(order_id)
         if not order:
             return {"ok": False, "message": "الطلب غير موجود."}
@@ -1707,6 +1712,8 @@ class FulfillmentEngine:
             )
             if not updated.rowcount:
                 return {"ok": False, "message": "حالة الطلب الحالية لا تسمح بالتسليم اليدوي."}
+        if delivery_html is not None:
+            self.storage.set_meta(f"manual_delivery_html.{order_id}", delivery_html)
         self.storage.add_audit_log("admin", admin_id, "order_manual_delivery", "order", order_id)
         if status == "delivery_ready":
             return self.send_customer_delivery(order_id)

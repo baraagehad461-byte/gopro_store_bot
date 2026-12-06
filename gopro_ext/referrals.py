@@ -950,7 +950,7 @@ class ReferralService:
             self.storage.add_audit_log("admin", admin_id, "referral_claim_delivery_verified", "claim", claim_id)
         return bool(confirmed)
 
-    def admin_approve_claim(self, claim_id: int, admin_id: Any, delivery_note: str = "") -> Tuple[bool, str]:
+    def admin_approve_claim(self, claim_id: int, admin_id: Any, delivery_note: str = "", *, delivery_html=None) -> Tuple[bool, str]:
         if delivery_note and not self.fulfillment._delivery_text(delivery_note):
             return False, "أرسل بيانات تسليم صالحة وآمنة."
         with self.storage.immediate_transaction() as conn:
@@ -975,6 +975,9 @@ class ReferralService:
                 + (f"📦 <b>التفاصيل:</b>\n<code>{html.escape(delivery_note)}</code>" if delivery_note else ""),
                 reward_name=campaign["name"], delivery_data=delivery_note,
             )
+            if delivery_html and delivery_note:
+                escaped = html.escape(delivery_note)
+                message = message.replace(f"<code>{escaped}</code>", delivery_html, 1)
             if self.delivery_send_fn:
                 result = self.delivery_send_fn(int(claim["user_id"]), message)
         except Exception:

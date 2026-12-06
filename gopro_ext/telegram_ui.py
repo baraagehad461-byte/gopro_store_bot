@@ -13,6 +13,7 @@ from urllib.parse import quote_plus
 from telebot import types
 
 from button_styles import inline_button, delivery_copy_markup
+from rich_text import capture
 
 from .analytics import AnalyticsService
 from .central_wallet import FUNDING_MODE_LABELS, CentralWalletService
@@ -2076,7 +2077,8 @@ class ExtensionTelegramUI:
                 payload = payload["result"]
             delivery = self.fulfillment._delivery_text(payload)
             if delivery:
-                text += f"\n\n📋 <b>بيانات التسليم:</b>\n<code>{self._esc(delivery)}</code>"
+                rich = self.storage.get_meta(f"manual_delivery_html.{order['id']}")
+                text += "\n\n📋 <b>بيانات التسليم:</b>\n" + (rich or f"<code>{self._esc(delivery)}</code>")
             markup = delivery_copy_markup(delivery) if delivery else None
             if markup is None:
                 markup = types.InlineKeyboardMarkup()
@@ -2676,7 +2678,7 @@ class ExtensionTelegramUI:
         if action == "ext_ord_manual":
             oid = state["order_id"]
             self.admin_states.pop(admin_id, None)
-            res = self.fulfillment.admin_resolve_manual_delivery(oid, admin_id, text)
+            res = self.fulfillment.admin_resolve_manual_delivery(oid, admin_id, text, delivery_html=capture(message))
             self.bot.reply_to(message, f"✅ {res.get('message', '')}")
             return True
 
@@ -2715,7 +2717,7 @@ class ExtensionTelegramUI:
             clm_id = state["claim_id"]
             note = "" if text.lower() == "/skip" else text
             try:
-                ok, msg_txt = self.referrals.admin_approve_claim(clm_id, admin_id, delivery_note=note)
+                ok, msg_txt = self.referrals.admin_approve_claim(clm_id, admin_id, delivery_note=note, delivery_html=capture(message) if note else None)
             except Exception:
                 logging.getLogger(__name__).exception("Referral claim approval failed: %s", clm_id)
                 self.bot.reply_to(message, "⚠️ تعذّر تأكيد نتيجة الاعتماد. راجع حالة المطالبة أو حاول مرة أخرى.")
