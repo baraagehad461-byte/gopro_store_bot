@@ -158,7 +158,11 @@ class FulfillmentEngine:
                     dropped = True
                     continue
                 if artifact.search(part) or field in {
-                    "code", "activationcode", "activationcodes", "redeemcode", "licensekey",
+                    "code", "key", "license", "serial", "serialnumber", "serialkey",
+                    "activation", "activationcode", "activationcodes", "activationlink",
+                    "redeemcode", "redeemlink", "invitelink", "downloadlink", "licensekey",
+                    "voucher", "vouchercode", "productkey", "subscriptioncode", "giftcardcode",
+                    "accountdetails", "accountinfo", "logindetails", "accessdetails",
                 }:
                     identified = True
                 kept.append(part)
