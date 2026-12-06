@@ -20,3 +20,5 @@ gopro_extensions.sqlite3*
 *.tmp
 *.bak
 *.log
+announcement_settings.json
+announcement_settings.json.tmp
