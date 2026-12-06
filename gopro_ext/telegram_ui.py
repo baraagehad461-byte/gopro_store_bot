@@ -1126,8 +1126,9 @@ class ExtensionTelegramUI:
             if self._deny_non_admin(call):
                 return
             sid = int(call.data.replace("ext_adm_sup_test_", ""))
+            bot.answer_callback_query(call.id, "⏳ جارٍ التنفيذ، ستظهر النتيجة هنا.")
             res = self.fulfillment.test_supplier_connection(sid)
-            bot.answer_callback_query(call.id, "✅ نجح الاتصال" if res.get("ok") else "❌ تعذر الاتصال", show_alert=False)
+            # Connection result is reported in the message below.
             bot.send_message(call.message.chat.id, f"🧪 <b>نتيجة اختبار المورد #{sid}:</b>\n{self._esc(res.get('message', ''))}")
             self.show_supplier_detail(call, sid)
 
@@ -1575,8 +1576,9 @@ class ExtensionTelegramUI:
             if self._deny_non_admin(call):
                 return
             oid = int(call.data.replace("ext_adm_ord_rec_", ""))
+            bot.answer_callback_query(call.id, "⏳ جارٍ التنفيذ، ستظهر النتيجة هنا.")
             res = self.fulfillment.reconcile_order(oid)
-            bot.answer_callback_query(call.id, res.get("message", "")[:180], show_alert=True)
+            bot.send_message(call.message.chat.id, self._esc(res.get("message") or "تم فحص حالة الطلب."))
             self.show_order_detail(call, oid)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ord_retry_"))
@@ -1585,8 +1587,9 @@ class ExtensionTelegramUI:
             if self._deny_non_admin(call):
                 return
             oid = int(call.data.replace("ext_adm_ord_retry_", ""))
+            bot.answer_callback_query(call.id, "⏳ جارٍ التنفيذ، ستظهر النتيجة هنا.")
             res = self.fulfillment.fulfill_order(oid)
-            bot.answer_callback_query(call.id, res.get("message", res.get("status", ""))[:180], show_alert=True)
+            bot.send_message(call.message.chat.id, self._esc(res.get("message") or res.get("status") or "راجع حالة الطلب."))
             self.show_order_detail(call, oid)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ord_send_"))
@@ -1595,8 +1598,9 @@ class ExtensionTelegramUI:
             if self._deny_non_admin(call):
                 return
             oid = int(call.data.removeprefix("ext_adm_ord_send_"))
+            bot.answer_callback_query(call.id, "⏳ جارٍ التنفيذ، ستظهر النتيجة هنا.")
             result = self.fulfillment.send_customer_delivery(oid, allow_retry=True)
-            bot.answer_callback_query(call.id, result.get("message", "")[:180], show_alert=True)
+            bot.send_message(call.message.chat.id, self._esc(result.get("message") or "راجع حالة التسليم."))
             self.show_order_detail(call, oid)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_ord_manual_"))

@@ -21,6 +21,8 @@ import string
 import sqlite3
 import datetime
 import threading
+import time
+from collections import OrderedDict
 import traceback
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
@@ -65,22 +67,59 @@ _admins_lock = threading.RLock()
 user_states = {}
 admin_action_states = {}
 
+# Cache only successful membership checks for read-only navigation.
+# Purchase, payment, referral eligibility and explicit verification stay live.
+_NAVIGATION_CALLBACKS = frozenset({
+    "handle_back_to_products_callback", "handle_history_page",
+    "handle_support_callback", "handle_my_account_info_callback",
+    "handle_refresh_wallet", "handle_adm_back_to_main", "handle_adm_view_stats",
+    "handle_adm_view_pending", "handle_notification_my_orders",
+})
+_membership_cache = OrderedDict()
+_membership_cache_lock = threading.Lock()
+_MEMBERSHIP_TTL = 25
+_MEMBERSHIP_MAX = 4096
+
+def ack_navigation(call):
+    if getattr(call, "_gopro_early_ack", False):
+        return
+    try:
+        bot.answer_callback_query(call.id)
+        call._gopro_early_ack = True
+    except Exception:
+        pass
+
 def safe_callback(func):
-    """Decorator that ensures answer_callback_query is always called, preventing infinite spinning."""
+    """Acknowledge navigation early; preserve action-specific confirmation alerts."""
     def wrapper(call):
+        started = time.monotonic()
+        checked = started
+        navigation = func.__name__ in _NAVIGATION_CALLBACKS
         try:
             user_id = call.from_user.id
-            track_user_activity(call.from_user)
-            if not require_subscription(user_id, call.message.chat.id if call.message else user_id, call=call):
+            if not require_subscription(user_id, call.message.chat.id if call.message else user_id,
+                                        call=call, cached_navigation=navigation):
                 return
+            checked = time.monotonic()
+            if navigation:
+                ack_navigation(call)
+            # Keep exact referral activity and analytics behavior.
+            track_user_activity(call.from_user)
             func(call)
-        except Exception as e:
-            print(f"Error in callback handler {func.__name__}: {e}")
+        except Exception:
+            print(f"Error in callback handler {func.__name__}")
             traceback.print_exc()
             try:
-                bot.answer_callback_query(call.id, "❌ حدث خطأ غير متوقع، يرجى المحاولة لاحقاً.", show_alert=True)
+                if getattr(call, "_gopro_early_ack", False) and call.message:
+                    bot.send_message(call.message.chat.id, "❌ حدث خطأ غير متوقع، يرجى المحاولة لاحقاً.")
+                else:
+                    bot.answer_callback_query(call.id, "❌ حدث خطأ غير متوقع، يرجى المحاولة لاحقاً.", show_alert=True)
             except Exception:
                 pass
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= 1.0:
+                print(f"Slow callback {func.__name__}: total={elapsed:.2f}s membership={checked-started:.2f}s", flush=True)
     wrapper.__name__ = func.__name__
     return wrapper
 
@@ -562,9 +601,16 @@ SUBSCRIPTION_CHECK_UNAVAILABLE = "⚠️ تعذّر التحقق من الاشت
 PUBLIC_START_SECTIONS = frozenset(("referrals", "rewards"))
 PUBLIC_JOIN_CALLBACKS = {f"check_join:{section}": section for section in PUBLIC_START_SECTIONS}
 
-def is_user_subscribed(user_id):
+def is_user_subscribed(user_id, *, cached_navigation=False):
     if is_admin(user_id):
         return True
+    if cached_navigation:
+        with _membership_cache_lock:
+            verified_at = _membership_cache.get(user_id)
+            if verified_at is not None and time.monotonic() - verified_at < _MEMBERSHIP_TTL:
+                return True
+    with _membership_cache_lock:
+        _membership_cache.pop(user_id, None)
     for chat in (REQUIRED_GROUP, REQUIRED_CHANNEL):
         try:
             member = bot.get_chat_member(chat, user_id)
@@ -586,10 +632,15 @@ def is_user_subscribed(user_id):
                 return None
         elif status not in ("member", "administrator", "creator"):
             return None
+    with _membership_cache_lock:
+        _membership_cache[user_id] = time.monotonic()
+        _membership_cache.move_to_end(user_id)
+        while len(_membership_cache) > _MEMBERSHIP_MAX:
+            _membership_cache.popitem(last=False)
     return True
 
-def require_subscription(user_id, chat_id, *, section=None, call=None):
-    status = is_user_subscribed(user_id)
+def require_subscription(user_id, chat_id, *, section=None, call=None, cached_navigation=False):
+    status = is_user_subscribed(user_id, cached_navigation=cached_navigation)
     if status is True:
         return True
     if call:
@@ -1173,7 +1224,7 @@ def handle_support_callback(call):
             types.InlineKeyboardButton("💬 مراسلة واتساب", url=f"https://wa.me/2{SUPPORT_WHATSAPP}"),
             types.InlineKeyboardButton("✈️ مراسلة تيليجرام", url="https://t.me/gopro_store_team")
         )
-        bot.answer_callback_query(call.id)
+        ack_navigation(call)
         bot.send_message(call.message.chat.id, support_text, reply_markup=markup)
     except Exception as e:
         print(f"Error in support callback: {e}")
@@ -1282,7 +1333,7 @@ def handle_account_info_command(message):
 @safe_callback
 def handle_my_account_info_callback(call):
     user_id = call.from_user.id
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     text, markup = format_user_account_info(
         user_id,
         first_name=call.from_user.first_name,
@@ -1393,7 +1444,7 @@ def handle_history_page(call):
     page = call.data.split(":", 1)[1]
     if not page.isdigit() or len(page) > 8:
         return
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     show_purchase_history(call.message.chat.id, call.from_user.id, int(page), call=call)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("hist_detail:"))
@@ -1508,7 +1559,7 @@ def handle_check_join_callback(call):
 @bot.callback_query_handler(func=lambda c: c.data == "back_to_products")
 @safe_callback
 def handle_back_to_products_callback(call):
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     user_id = call.from_user.id
     role = get_user_role(user_id)
     badge = role_badge_display(role)
@@ -2830,7 +2881,7 @@ def handle_admin_panel(message):
 def handle_adm_back_to_main(call):
     if not is_admin(call.from_user.id):
         return
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     safe_edit_message_text(
         call,
         "🛠 <b>لوحة تحكم وإدارة المتجر (Admin Dashboard)</b>\n\nاختر من الأقسام التالية:",
@@ -2843,7 +2894,7 @@ def handle_adm_back_to_main(call):
 def handle_adm_view_pending(call):
     if not is_admin(call.from_user.id):
         return
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     with database_connection() as conn:
         pending = conn.execute("""
             SELECT * FROM payment_requests WHERE status = 'awaiting_admin' ORDER BY id ASC LIMIT 10
@@ -2865,7 +2916,7 @@ def handle_adm_view_pending(call):
 def handle_adm_view_stats(call):
     if not is_admin(call.from_user.id):
         return
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     with database_connection() as conn:
         accepted = conn.execute("SELECT * FROM payment_requests WHERE status = 'accepted'").fetchall()
 
@@ -4199,7 +4250,7 @@ def handle_notification_my_orders(call):
     if call.message.chat.type != "private":
         bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
         return
-    bot.answer_callback_query(call.id)
+    ack_navigation(call)
     show_purchase_history(call.message.chat.id, call.from_user.id)
 
 # ================= Unavailable Package Handler =================
