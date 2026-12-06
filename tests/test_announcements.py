@@ -127,7 +127,7 @@ class AnnouncementManagerTests(unittest.TestCase):
     def test_automatic_product_ad_uses_description_and_package_summary(self):
         self.manager.announce_product("chatgpt")
         text = self.bot.messages[0][1]
-        self.assertIn("تفاصيل المنتج", text)
+        self.assertIn("تفاصيل ومميزات المنتج", text)
         self.assertIn("إنشاء المحتوى", text)
         self.assertIn("Plus", text)
         self.assertIn("استخدام نماذج متقدمة", text)
