@@ -28,7 +28,6 @@ from .supplier_adapters import (
     SupplierAPIError,
     UnsupportedSupplierProtocolError,
     get_adapter_for_supplier,
-    is_nice_store,
 )
 
 
@@ -186,10 +185,8 @@ class FulfillmentEngine:
                 return {"ok": False, "message": "لا توجد رسالة تسليم قابلة للإرسال لهذا الطلب."}
             order = dict(row)
             payload = json.loads(order["delivery_payload_json"])
-            if isinstance(payload, dict) and payload.get("nice_delivery") is True:
-                delivery_text, reason = self._supplier_delivery_text(payload.get("result"))
-            else:
-                delivery_text, reason = self._delivery_text(payload), ""
+            raw_delivery = payload.get("result") if isinstance(payload, dict) and "result" in payload else payload
+            delivery_text, reason = self._supplier_delivery_text(raw_delivery)
             expected_user = int(order["customer_user_id"] or 0)
             if not delivery_text or expected_user <= 0 or not self.delivery_send_fn:
                 reason = reason or ("لا توجد بيانات تسليم محفوظة قابلة للإرسال." if not delivery_text
@@ -216,7 +213,7 @@ class FulfillmentEngine:
             package_name=order["package_name"] or order["local_package_id"],
             price=order["selling_price"], delivery_data=delivery_text,
         )
-        if isinstance(payload, dict) and set(payload) == {"result"}:
+        if isinstance(payload, dict) and "result" in payload:
             rich = self.storage.get_meta(f"manual_delivery_html.{order_id}")
             escaped = html.escape(delivery_text)
             if rich and f"<code>{escaped}</code>" in message:
@@ -256,14 +253,12 @@ class FulfillmentEngine:
         order_id = order["id"]
         telegram = order["source"] == "telegram"
         error = ""
-        if telegram and is_nice_store(supplier.get("base_url") or ""):
+        if telegram:
+            # One safety filter and one delivery contract for every REST supplier.
             delivery, reason = self._supplier_delivery_text(delivery)
             error = "" if delivery else delivery_issue or reason
-            payload = json.dumps({"result": delivery, "nice_delivery": True}, ensure_ascii=False)
+            payload = json.dumps({"result": delivery}, ensure_ascii=False)
         else:
-            if telegram and not self._delivery_text(delivery):
-                delivery = None
-                error = delivery_issue or "المورد أكد التنفيذ، لكن بيانات التسليم غير متاحة أو غير آمنة."
             payload = json.dumps(delivery if isinstance(delivery, dict) else {"result": delivery}, ensure_ascii=False)
         status = ("delivery_ready" if delivery else "awaiting_delivery") if telegram else "completed"
         now = utc_now_iso()

@@ -96,6 +96,69 @@ def render_template_obj(template: Any, context: Dict[str, Any]) -> Any:
     return template
 
 
+# Common REST response envelopes and named delivery artifact fields.
+_DELIVERY_FIELD_PRIORITY = (
+    "delivered_keys", "delivery_data", "delivery_content", "delivery_text", "delivery",
+    "delivered_data", "delivered_content", "delivered_key", "credentials",
+    "activation_codes", "activation_code", "redeem_code", "license_key",
+    "activation_link", "redeem_link", "invite_link", "download_link",
+    "voucher_code", "voucher", "serial_key", "serial", "account_details",
+    "account_info", "login_details", "access_details", "key", "code",
+)
+_ENVELOPE_KEYS = frozenset({
+    "data", "result", "order", "response", "payload", "output", "details",
+    "body", "item", "activation", "delivery", "content", "record",
+})
+
+def _normalise_field_name(value: Any) -> str:
+    return "".join(ch for ch in str(value).lower() if ch.isalnum())
+
+def find_delivery_artifact(payload: Any) -> Any:
+    """Find only a named delivery artifact in conventional response envelopes."""
+    queue: List[Tuple[Any, int]] = [(payload, 0)]
+    visited = set()
+    priority = {_normalise_field_name(name): rank for rank, name in enumerate(_DELIVERY_FIELD_PRIORITY)}
+    while queue:
+        node, depth = queue.pop(0)
+        if depth > 6 or id(node) in visited:
+            continue
+        if isinstance(node, dict):
+            visited.add(id(node))
+            candidates = []
+            for key, value in node.items():
+                label = _normalise_field_name(key)
+                if label in priority and value not in (None, "", [], {}):
+                    if isinstance(value, (str, dict, list)):
+                        candidates.append((priority[label], label, value))
+                    elif isinstance(value, int) and not isinstance(value, bool) and label in {
+                        "activationcode", "activationcodes", "redeemcode", "licensekey"
+                    }:
+                        candidates.append((priority[label], label, str(value)))
+            if candidates:
+                _, label, value = min(candidates, key=lambda item: item[0])
+                if label == "deliveredkeys" and isinstance(value, list) and all(isinstance(x, str) for x in value):
+                    value = "\n".join(x.strip() for x in value if x.strip())
+                return value
+            for key, value in node.items():
+                if _normalise_field_name(key) in _ENVELOPE_KEYS and isinstance(value, (dict, list)):
+                    queue.append((value, depth + 1))
+        elif isinstance(node, list):
+            visited.add(id(node))
+            for value in node[:50]:
+                if isinstance(value, (dict, list)):
+                    queue.append((value, depth + 1))
+    return None
+
+def first_json_value(payload: Any, paths: List[Optional[str]]) -> Any:
+    for path in paths:
+        if not path:
+            continue
+        value = extract_json_path(payload, path)
+        if value is not None and value != "":
+            return value
+    return None
+
+
 class BaseSupplierAdapter(ABC):
     """Abstract base class for external supplier integrations."""
 
@@ -502,29 +565,26 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         )
 
         rm = self.response_mapping
-        ext_id = (
-            extract_json_path(data, rm.get("external_order_id_path", "order_id"))
-            or extract_json_path(data, "data.order_id")
-            or (extract_json_path(data, "data.order.id") if is_nice_store(self.base_url) else None)
-            or extract_json_path(data, "id")
-        )
-        raw_status = str(
-            extract_json_path(data, rm.get("status_path", "status"))
-            or extract_json_path(data, "data.status")
-            or (extract_json_path(data, "data.order.status") if is_nice_store(self.base_url) else None)
-            or "processing"
-        ).lower()
-        cost_val = extract_json_path(data, rm.get("cost_path", "cost"))
-        if cost_val is None:
-            cost_val = extract_json_path(data, "data.cost")
-
+        ext_id = first_json_value(data, [
+            rm.get("external_order_id_path"), "order_id", "data.order_id", "order.id",
+            "data.order.id", "data.id", "result.order_id", "result.id", "result.data.id",
+            "response.order_id", "response.id", "payload.order_id", "payload.id", "id",
+        ])
+        configured_status_path = ep.get("status_path") or rm.get("status_path")
+        raw_status_value = first_json_value(data, [
+            configured_status_path, "status", "data.status", "order.status", "data.order.status",
+            "result.status", "result.order.status", "result.data.status", "response.status",
+            "response.data.status", "payload.status", "payload.order.status",
+        ])
+        cost_val = first_json_value(data, [rm.get("cost_path"), "cost", "data.cost", "order.cost", "data.order.cost"])
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
         delivery, delivery_issue = self._delivery_result(
             data, delivery_path, bool(order_context.get("telegram_delivery")), creation=True,
         )
+        raw_status = str(raw_status_value or ("completed" if delivery is not None else "processing")).lower()
 
-        completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
-        failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "unavailable", "insufficient_balance"])}
+        completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "complete", "success", "successful", "delivered", "fulfilled", "done", "finished", "activated"])}
+        failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "canceled", "unavailable", "insufficient_balance", "error"])}
 
         if raw_status in failed_set:
             err_txt = str(extract_json_path(data, rm.get("error_path", "error")) or raw_status)
@@ -552,43 +612,11 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         delivery = self._extract_delivery(data, configured_path, telegram, creation=creation)
         if not telegram:
             return delivery, ""
-
-        if is_nice_store(self.base_url):
-            # Consider only delivery-named fields, never forward an entire order envelope.
-            fields = (
-                "delivery", "delivery_data", "delivery_content", "delivery_text",
-                "delivered_data", "delivered_content", "credentials",
-            )
-            artifacts = ("activation_code", "activation_codes", "redeem_code", "license_key",
-                         "activation_link", "redeem_link", "invite_link", "download_link")
-            envelopes = ("", "data", "order", "data.order", "result", "data.result", "result.order")
-            original = delivery
-            if configured_path and configured_path.split(".")[-1] in ("data", "result", "order"):
-                delivery = None
-            if not delivery:
-                for envelope in envelopes:
-                    node = extract_json_path(data, envelope) if envelope else data
-                    if not isinstance(node, dict):
-                        continue
-                    for field in fields:
-                        if node.get(field):
-                            return node[field], ""
-                    # Nice Shop returns the complete list plus a singular alias.
-                    # Prefer the list so multi-quantity purchases are not truncated.
-                    keys = node.get("delivered_keys")
-                    if isinstance(keys, list) and keys and all(isinstance(k, str) and k.strip() for k in keys):
-                        return "\n".join(keys), ""
-                    key = node.get("delivered_key")
-                    if isinstance(key, str) and key.strip():
-                        return key, ""
-                    selected = {field: node[field] for field in artifacts if node.get(field)}
-                    if selected:
-                        return selected, ""
-            if not delivery and original and configured_path:
-                return None, "مسار التسليم يشير إلى ظرف الطلب بالكامل، ولم نجد داخله حقل تسليم معروفاً."
-
         if delivery is None:
-            issue = "حقل التسليم المضبوط غير موجود في رد المورد." if configured_path else "رد المورد لا يحتوي على حقل تسليم معروف."
+            issue = (
+                "مسار التسليم المضبوط غير موجود أو لا يحتوي على حقل تسليم معروف."
+                if configured_path else "لم يعثر محرك التسليم الموحد على حقل تسليم معروف في رد المورد."
+            )
             return None, issue
         if not delivery or (isinstance(delivery, str) and not delivery.strip()):
             return None, "حقل التسليم موجود في رد المورد لكنه فارغ."
@@ -596,12 +624,22 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
 
     @staticmethod
     def _extract_delivery(data: Any, configured_path: Optional[str], telegram: bool, *, creation: bool) -> Any:
-        if configured_path and telegram:
-            return extract_json_path(data, configured_path)
+        if configured_path:
+            selected = extract_json_path(data, configured_path)
+            if selected not in (None, "", [], {}):
+                leaf = _normalise_field_name(configured_path.split(".")[-1])
+                if telegram and isinstance(selected, (dict, list)) and leaf in _ENVELOPE_KEYS:
+                    nested = find_delivery_artifact(selected)
+                    if nested is not None:
+                        return nested
+                else:
+                    return selected
+        if telegram:
+            return find_delivery_artifact(data)
         delivery = extract_json_path(data, configured_path or "delivery")
         if delivery is None:
             delivery = extract_json_path(data, "data.delivery")
-        if delivery is None and not telegram:
+        if delivery is None:
             delivery = extract_json_path(data, "result")
             if delivery is None and creation:
                 delivery = extract_json_path(data, "credentials")
@@ -616,12 +654,12 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         ctx = {"external_order_id": external_order_id, "order_id": external_order_id, **(extra_context or {})}
         _, data = self._read_supplier_state(ep, ctx)
         rm = self.response_mapping
-        raw_status = str(
-            extract_json_path(data, ep.get("status_path") or rm.get("status_path", "status"))
-            or extract_json_path(data, "data.status")
-            or (extract_json_path(data, "data.order.status") if is_nice_store(self.base_url) else None)
-            or "unknown"
-        ).lower()
+        configured_status_path = ep.get("status_path") or rm.get("status_path")
+        raw_status_value = first_json_value(data, [
+            configured_status_path, "status", "data.status", "order.status", "data.order.status",
+            "result.status", "result.order.status", "result.data.status", "response.status",
+            "response.data.status", "payload.status", "payload.order.status",
+        ])
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
         if is_nice_store(self.base_url):
             # The same order has a numeric order_id and an ORD-... public_id.
@@ -639,10 +677,13 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         delivery, delivery_issue = self._delivery_result(
             data, delivery_path, bool(ctx.get("telegram_delivery")), creation=False,
         )
-        cost_val = extract_json_path(data, rm.get("cost_path", "cost"))
+        if raw_status_value is None and delivery is not None:
+            raw_status_value = "completed"
+        raw_status = str(raw_status_value or "unknown").lower()
+        cost_val = first_json_value(data, [rm.get("cost_path"), "cost", "data.cost", "order.cost", "data.order.cost"])
 
-        completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "success", "delivered", "fulfilled", "done"])}
-        failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "refunded"])}
+        completed_set = {s.lower() for s in rm.get("completed_statuses", ["completed", "complete", "success", "successful", "delivered", "fulfilled", "done", "finished", "activated"])}
+        failed_set = {s.lower() for s in rm.get("failed_statuses", ["failed", "rejected", "cancelled", "canceled", "refunded", "error"])}
         if raw_status in completed_set:
             norm = "completed"
         elif raw_status in failed_set:
