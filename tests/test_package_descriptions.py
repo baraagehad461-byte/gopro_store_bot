@@ -41,6 +41,9 @@ class PackageDescriptionTestCase(unittest.TestCase):
         os.environ["SHOP_BOT_DB_PATH"] = os.path.join(cls.tmpdir.name, "shop_bot.sqlite3")
         os.environ["GOPRO_EXTENSIONS_DB_PATH"] = os.path.join(cls.tmpdir.name, "ext.sqlite3")
         os.environ.setdefault("GOPRO_ENCRYPTION_KEY", "test-only-encryption-key-not-for-prod")
+        # main.py now requires a token from the environment; tests use a fake
+        # value and never make Telegram network requests.
+        os.environ.setdefault("BOT_TOKEN", "123456:TEST_ONLY_NOT_A_REAL_TOKEN")
 
         import main as bot_main
         cls.bot_main = bot_main
