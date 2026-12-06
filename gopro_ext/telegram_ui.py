@@ -103,6 +103,7 @@ class ExtensionTelegramUI:
         save_user_state_fn: Callable[[int, Dict[str, Any]], None],
         format_currency_fn: Callable[[Any], str],
         has_core_message_templates: bool = True,
+        announce_topup_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         self.bot = bot
         self.storage = storage
@@ -129,6 +130,7 @@ class ExtensionTelegramUI:
         self.user_states = user_states
         self.save_user_state = save_user_state_fn
         self.format_currency = format_currency_fn
+        self.announce_topup_fn = announce_topup_fn
         self._bot_username_cache: Optional[str] = None
 
     def get_bot_username(self) -> str:
@@ -2322,7 +2324,12 @@ class ExtensionTelegramUI:
             if self._deny_non_admin(call):
                 return
             tid = int(call.data.replace("ext_adm_top_app_", ""))
-            ok, msg_txt, _ = self.exported_api.approve_topup_request(tid, call.from_user.id)
+            ok, msg_txt, updated = self.exported_api.approve_topup_request(tid, call.from_user.id)
+            if ok and updated and self.announce_topup_fn:
+                try:
+                    self.announce_topup_fn(updated)
+                except Exception:
+                    logging.getLogger(__name__).exception("Public top-up announcement failed safely.")
             bot.answer_callback_query(call.id, msg_txt[:180], show_alert=True)
 
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_top_rej_"))
