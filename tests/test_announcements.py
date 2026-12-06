@@ -27,8 +27,19 @@ class AnnouncementManagerTests(unittest.TestCase):
         self.store = {
             "chatgpt": {
                 "name": "ChatGPT Plus",
+                "description": "مساعد ذكي للكتابة والتلخيص وتحليل المعلومات.",
+                "features": ["إنشاء المحتوى", "تلخيص الملفات", "المساعدة في البحث"],
                 "available": True,
-                "packages": [{"id": "plus", "label": "Plus", "retail_price": "250 ج", "available": True}],
+                "packages": [{
+                    "id": "plus",
+                    "label": "Plus",
+                    "retail_price": "250 ج",
+                    "desc": "اشتراك ChatGPT Plus لمدة شهر.",
+                    "features": ["استخدام نماذج متقدمة", "سرعة وأولوية أعلى"],
+                    "duration": "شهر",
+                    "warranty": "ضمان شهر",
+                    "available": True,
+                }],
             },
             "capcut": {
                 "name": "CapCut",
@@ -61,7 +72,8 @@ class AnnouncementManagerTests(unittest.TestCase):
     def test_purchase_announcement_contains_no_customer_identity(self):
         results = self.manager.announce_purchase({
             "product_key": "chatgpt",
-            "package_name": "Plus",
+            "package_key": "plus",
+            "package_name": "اسم عام غير دقيق",
             "quantity": 3,
             "total_amount": "750 ج",
             "user_id": 123456,
@@ -70,6 +82,11 @@ class AnnouncementManagerTests(unittest.TestCase):
         })
         self.assertEqual(len(results), 2)
         text = self.bot.messages[0][1]
+        self.assertIn("Plus", text)
+        self.assertNotIn("اسم عام غير دقيق", text)
+        self.assertIn("استخدام نماذج متقدمة", text)
+        self.assertIn("مدة الاشتراك", text)
+        self.assertIn("ضمان شهر", text)
         self.assertIn("3", text)
         self.assertIn("750 ج", text)
         self.assertNotIn("Private Name", text)
@@ -111,7 +128,35 @@ class AnnouncementManagerTests(unittest.TestCase):
         self.manager.announce_product("chatgpt")
         text = self.bot.messages[0][1]
         self.assertIn("تفاصيل المنتج", text)
+        self.assertIn("إنشاء المحتوى", text)
         self.assertIn("Plus", text)
+        self.assertIn("استخدام نماذج متقدمة", text)
+        self.assertIn("ضمان شهر", text)
+        self.assertIn("250 ج", text)
+
+    def test_legacy_product_template_still_appends_product_and_package_features(self):
+        self.manager.set_template("product_available", "📣 {product_name} — {price} — {availability}")
+        self.manager.announce_product("chatgpt")
+        text = self.bot.messages[0][1]
+        self.assertIn("تلخيص الملفات", text)
+        self.assertIn("استخدام نماذج متقدمة", text)
+        self.assertIn("ضمان شهر", text)
+
+    def test_legacy_purchase_template_still_shows_exact_package_and_details(self):
+        self.manager.set_template("purchase_success", "تم شراء {product_name} بنجاح.")
+        self.manager.announce_purchase({
+            "product_key": "chatgpt",
+            "package_key": "plus",
+            "package_name": "",
+            "quantity": 1,
+            "total_amount": "250 ج",
+        })
+        text = self.bot.messages[0][1]
+        self.assertIn("Plus", text)
+        self.assertIn("الكمية:", text)
+        self.assertIn("1", text)
+        self.assertIn("اشتراك ChatGPT Plus لمدة شهر", text)
+        self.assertIn("استخدام نماذج متقدمة", text)
         self.assertIn("250 ج", text)
 
     def test_topup_announcement_contains_only_amount_and_currency(self):
