@@ -33,18 +33,23 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "last_product_key": None,
     "templates": {
         "product_available": (
-            "✨ <b>منتج متاح الآن في GoPro Store</b> ✨\n\n"
+            "✨ <b>عرض مميز متاح الآن في GoPro Store</b> ✨\n\n"
             "🛍️ <b>{product_name}</b>\n\n"
-            "📝 <b>عن المنتج:</b>\n{product_description}\n\n"
-            "📦 <b>الباقات المتاحة:</b>\n{packages_summary}\n\n"
-            "⚡️ اطلب الآن واستمتع بالتفعيل والتسليم السريع 💚"
+            "📝 <b>تفاصيل ومميزات المنتج:</b>\n{product_description}\n\n"
+            "📦 <b>الباقات المتاحة وتفاصيلها:</b>\n{packages_summary}\n\n"
+            "📌 الحالة: <b>{availability}</b>\n"
+            "⚡️ اختار الباقة المناسبة ليك واطلبها الآن 💚"
         ),
         "purchase_success": (
             "🎉 <b>عملية شراء جديدة تمت بنجاح!</b> 🎉\n\n"
             "🛍️ المنتج: <b>{product_name}</b>\n"
-            "🎁 الباقة: <b>{package_name}</b>\n"
+            "🎁 الباقة المحددة: <b>{package_name}</b>\n"
             "📦 الكمية: <b>{quantity}</b>\n"
-            "💰 قيمة الطلب: <b>{amount}</b>\n"
+            "💰 قيمة الطلب: <b>{amount}</b>\n\n"
+            "📝 <b>عن المنتج:</b>\n{product_description}\n\n"
+            "✨ <b>مميزات وتفاصيل الباقة:</b>\n{package_description}\n"
+            "⏳ مدة الاشتراك: <b>{package_duration}</b>\n"
+            "🛡️ الضمان: <b>{package_warranty}</b>\n"
             "✅ الحالة: <b>تم الشراء بنجاح</b>\n\n"
             "❤️ شكراً لثقتكم في GoPro Store"
         ),
@@ -287,6 +292,50 @@ class AnnouncementManager:
             if isinstance(package, dict) and package.get("available", True)
         ]
 
+    @staticmethod
+    def _detail_text(value: Any) -> str:
+        """Normalize plain-text descriptions and feature lists without inventing claims."""
+        if value is None:
+            return ""
+        if isinstance(value, dict):
+            values = [str(item).strip() for item in value.values() if item is not None and str(item).strip()]
+            return "\n".join(f"• {item}" for item in values)
+        if isinstance(value, (list, tuple, set)):
+            values = [str(item).strip() for item in value if item is not None and str(item).strip()]
+            return "\n".join(f"• {item}" for item in values)
+        return str(value).strip()
+
+    @classmethod
+    def _combined_details(cls, description: Any, features: Any) -> str:
+        description_text = cls._detail_text(description)
+        features_text = cls._detail_text(features)
+        if features_text and features_text != description_text:
+            if description_text:
+                return f"{description_text}\nالمميزات:\n{features_text}"
+            return features_text
+        return description_text
+
+    @classmethod
+    def _package_summary_line(cls, package: Dict[str, Any]) -> str:
+        label = str(package.get("label") or package.get("name") or "باقة").strip()
+        price = str(package.get("retail_price") or package.get("price") or "يُحدد عند الطلب").strip()
+        lines = [f"• {label} — {price}"]
+        description = cls._combined_details(
+            package.get("desc") or package.get("description"),
+            package.get("features") or package.get("benefits"),
+        )
+        if description:
+            lines.append(f"  ✨ التفاصيل والمميزات: {description}")
+        else:
+            lines.append("  ℹ️ لم تُضف تفاصيل ومميزات لهذه الباقة بعد.")
+        duration = package.get("duration") or package.get("period") or package.get("validity")
+        warranty = package.get("warranty") or package.get("guarantee")
+        if duration:
+            lines.append(f"  ⏳ المدة: {duration}")
+        if warranty:
+            lines.append(f"  🛡️ الضمان: {warranty}")
+        return "\n".join(lines)
+
     def _product_data(self, product_key: str) -> Optional[Dict[str, Any]]:
         store = self.get_store_data_fn() or {}
         product = store.get(product_key)
@@ -299,15 +348,15 @@ class AnnouncementManager:
         if packages:
             price = packages[0].get("retail_price") or packages[0].get("price") or ""
         price = price or product.get("retail_price") or product.get("price") or "يُحدد عند الطلب"
-        package_lines = []
-        for package in packages[:8]:
-            label = str(package.get("label") or package.get("name") or "باقة")
-            package_price = package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"
-            package_lines.append(f"• {label} — {package_price}")
+        package_lines = [self._package_summary_line(package) for package in packages[:8]]
+        product_description = self._combined_details(
+            product.get("description"),
+            product.get("features") or product.get("benefits"),
+        )
         return {
             "product_name": product.get("name") or product_key,
-            "product_description": product.get("description") or "تواصل معنا لمعرفة تفاصيل المنتج ومميزاته.",
-            "packages_summary": "\n".join(package_lines) if package_lines else "تواصل معنا لمعرفة الباقات المتاحة.",
+            "product_description": product_description or "لم تُضف تفاصيل ومميزات المنتج بعد.",
+            "packages_summary": "\n\n".join(package_lines) if package_lines else f"💰 السعر: {price}\nلا توجد باقات منفصلة لهذا المنتج.",
             "price": price,
             "availability": "متوفر الآن",
         }
@@ -328,7 +377,10 @@ class AnnouncementManager:
             raise ValueError("المنتج غير موجود في المتجر.")
         if not product.get("available", True):
             raise ValueError("هذا المنتج غير متاح حالياً ولا يمكن نشر إعلان شراء له.")
-        description = str(product.get("description") or "تواصل معنا لمعرفة تفاصيل المنتج ومميزاته.").strip()
+        description = self._combined_details(
+            product.get("description"),
+            product.get("features") or product.get("benefits"),
+        ) or "لم تُضف تفاصيل ومميزات المنتج بعد."
         packages = self._available_packages(product)
         lines = [
             "🌟 <b>اكتشف منتجاً مميزاً في GoPro Store</b> 🌟",
@@ -345,16 +397,24 @@ class AnnouncementManager:
                 label = html.escape(str(package.get("label") or package.get("name") or "باقة"))
                 price = html.escape(str(package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"))
                 lines.append(f"🔹 <b>{label}</b> — <b>{price}</b>")
-                package_description = str(package.get("desc") or package.get("description") or "").strip()
+                package_description = self._combined_details(
+                    package.get("desc") or package.get("description"),
+                    package.get("features") or package.get("benefits"),
+                )
                 if package_description:
-                    lines.append(f"   {html.escape(package_description[:180])}")
+                    lines.append(f"   ✨ {html.escape(package_description[:650])}")
+                else:
+                    lines.append("   ℹ️ لم تُضف تفاصيل ومميزات لهذه الباقة بعد.")
+                duration = package.get("duration") or package.get("period") or package.get("validity")
+                if duration:
+                    lines.append(f"   ⏳ المدة: {html.escape(str(duration))}")
                 warranty = package.get("warranty") or package.get("guarantee")
                 if warranty:
                     lines.append(f"   🛡️ الضمان: {html.escape(str(warranty))}")
         else:
             price = product.get("retail_price") or product.get("price")
             lines.append(f"🔹 السعر: <b>{html.escape(str(price or 'يُحدد عند الطلب'))}</b>")
-        lines.extend(["", "⚡️ اطلب الآن من متجرنا واستمتع بخدمة سريعة ودعم مستمر 💚"])
+        lines.extend(["", "⚡️ اختار الباقة المناسبة واطلب الآن من GoPro Store 💚"])
         return "\n".join(lines)[:3900]
 
     def _package_details_text(self, product_key: str, package_id: str) -> str:
@@ -373,8 +433,14 @@ class AnnouncementManager:
             raise ValueError("هذه الباقة غير متاحة حالياً ولا يمكن نشر إعلان شراء لها.")
         product_name = html.escape(str(product.get("name") or product_key))
         package_name = html.escape(str(package.get("label") or package.get("name") or "الباقة"))
-        product_description = str(product.get("description") or "").strip()
-        package_description = str(package.get("desc") or package.get("description") or "").strip()
+        product_description = self._combined_details(
+            product.get("description"),
+            product.get("features") or product.get("benefits"),
+        )
+        package_description = self._combined_details(
+            package.get("desc") or package.get("description"),
+            package.get("features") or package.get("benefits"),
+        )
         price = package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"
         duration = package.get("duration") or package.get("period") or package.get("validity")
         warranty = package.get("warranty") or package.get("guarantee")
@@ -385,9 +451,11 @@ class AnnouncementManager:
             f"🎁 <b>{package_name}</b>",
         ]
         if product_description:
-            lines.extend(["", "✨ <b>عن المنتج:</b>", html.escape(product_description[:900])])
+            lines.extend(["", "✨ <b>عن المنتج ومميزاته:</b>", html.escape(product_description[:900])])
         if package_description:
             lines.extend(["", "📋 <b>تفاصيل الباقة ومميزاتها:</b>", html.escape(package_description[:1500])])
+        else:
+            lines.extend(["", "📋 <b>تفاصيل الباقة:</b>", "لم تُضف مميزات تفصيلية لهذه الباقة بعد."])
         if duration:
             lines.append(f"⏳ <b>مدة الاشتراك:</b> {html.escape(str(duration))}")
         if warranty:
@@ -416,28 +484,110 @@ class AnnouncementManager:
     def preview_package(self, product_key: str, package_id: str) -> Tuple[str, Any]:
         return self._package_details_text(product_key, package_id), self._product_markup(product_key)
 
-    def announce_product(self, product_key: str, *, force: bool = False, test: bool = False) -> List[Dict[str, str]]:
-        self._validate_kind("product_available")
+    def _product_announcement_text(self, product_key: str) -> Optional[str]:
         values = self._product_data(product_key)
         if not values:
+            return None
+        template = self.get_settings()["templates"]["product_available"]
+        text = self._format(template, values)
+        extra = []
+        if "{product_description}" not in template:
+            extra.extend(["", "📝 <b>تفاصيل ومميزات المنتج:</b>", html.escape(str(values["product_description"])[:1100])])
+        if "{packages_summary}" not in template:
+            extra.extend(["", "📦 <b>الباقات المتاحة وتفاصيلها:</b>", html.escape(str(values["packages_summary"])[:2300])])
+        if extra:
+            text = text.rstrip() + "\n" + "\n".join(extra)
+        return text[:3900]
+
+    def _purchase_announcement_text(self, order: Dict[str, Any]) -> Tuple[str, str]:
+        store = self.get_store_data_fn() or {}
+        product_key = str(order.get("product_key") or "")
+        product = store.get(product_key, {}) if isinstance(store, dict) else {}
+        if not isinstance(product, dict):
+            product = {}
+        packages = product.get("packages") or []
+        packages = [item for item in (packages or []) if isinstance(item, dict)]
+        package_key = str(order.get("package_key") or order.get("package_id") or "").strip()
+        package_name_from_order = str(order.get("package_name") or "").strip()
+        package = next(
+            (
+                item for item in packages
+                if package_key and package_key in {
+                    str(item.get("id") or "").strip(),
+                    str(item.get("key") or "").strip(),
+                    str(item.get("package_key") or "").strip(),
+                }
+            ),
+            None,
+        )
+        if package is None and package_name_from_order:
+            wanted = package_name_from_order.casefold()
+            package = next(
+                (
+                    item for item in packages
+                    if wanted in {
+                        str(item.get("label") or "").strip().casefold(),
+                        str(item.get("name") or "").strip().casefold(),
+                    }
+                ),
+                None,
+            )
+        resolved_package_name = (
+            package.get("label") or package.get("name")
+            if package else package_name_from_order
+        ) or package_key or "باقة غير محددة"
+        package_description = self._combined_details(
+            (package or {}).get("desc") or (package or {}).get("description"),
+            (package or {}).get("features") or (package or {}).get("benefits"),
+        ) or "لم تُضف مميزات تفصيلية لهذه الباقة بعد."
+        product_description = self._combined_details(
+            product.get("description") if isinstance(product, dict) else "",
+            (product.get("features") or product.get("benefits")) if isinstance(product, dict) else "",
+        )
+        duration = (package or {}).get("duration") or (package or {}).get("period") or (package or {}).get("validity") or "غير محددة"
+        warranty = (package or {}).get("warranty") or (package or {}).get("guarantee") or "غير محدد"
+        values = {
+            "product_name": product.get("name") or product_key or "منتج",
+            "package_name": resolved_package_name,
+            "package_description": package_description,
+            "product_description": product_description or "لم تُضف تفاصيل المنتج بعد.",
+            "package_duration": duration,
+            "package_warranty": warranty,
+            "quantity": order.get("quantity") or 1,
+            "amount": order.get("total_amount") or order.get("amount") or "غير محدد",
+        }
+        template = self.get_settings()["templates"]["purchase_success"]
+        text = self._format(template, values)
+        extra = []
+        if "{package_name}" not in template:
+            extra.append(f"🎁 <b>الباقة المحددة:</b> {html.escape(str(resolved_package_name))}")
+        if "{quantity}" not in template:
+            extra.append(f"📦 <b>الكمية:</b> {html.escape(str(values['quantity']))}")
+        if "{amount}" not in template:
+            extra.append(f"💰 <b>قيمة الطلب:</b> {html.escape(str(values['amount']))}")
+        if "{package_description}" not in template:
+            extra.extend(["", "✨ <b>مميزات وتفاصيل الباقة:</b>", html.escape(str(values["package_description"])[:1300])])
+        if "{product_description}" not in template and product_description:
+            extra.extend(["", "📝 <b>عن المنتج:</b>", html.escape(str(product_description)[:700])])
+        if "{package_duration}" not in template and duration != "غير محددة":
+            extra.append(f"⏳ <b>مدة الاشتراك:</b> {html.escape(str(duration))}")
+        if "{package_warranty}" not in template and warranty != "غير محدد":
+            extra.append(f"🛡️ <b>الضمان:</b> {html.escape(str(warranty))}")
+        if extra:
+            text = text.rstrip() + "\n" + "\n".join(extra)
+        return text[:3900], product_key
+
+    def announce_product(self, product_key: str, *, force: bool = False, test: bool = False) -> List[Dict[str, str]]:
+        self._validate_kind("product_available")
+        text = self._product_announcement_text(product_key)
+        if not text:
             return []
-        settings = self.get_settings()
-        text = self._format(settings["templates"]["product_available"], values)
         return self._send("product_available", text, self._product_markup(product_key), force=force, test=test)
 
     def announce_purchase(self, order: Dict[str, Any], *, force: bool = False, test: bool = False) -> List[Dict[str, str]]:
         self._validate_kind("purchase_success")
-        store = self.get_store_data_fn() or {}
-        product_key = str(order.get("product_key") or "")
-        product = store.get(product_key, {}) if isinstance(store, dict) else {}
-        values = {
-            "product_name": product.get("name") or product_key or "منتج",
-            "package_name": order.get("package_name") or "",
-            "quantity": order.get("quantity") or 1,
-            "amount": order.get("total_amount") or order.get("amount") or "",
-        }
+        text, product_key = self._purchase_announcement_text(order)
         settings = self.get_settings()
-        text = self._format(settings["templates"]["purchase_success"], values)
         markup = types.InlineKeyboardMarkup()
         if product_key:
             markup.add(types.InlineKeyboardButton(
@@ -467,25 +617,29 @@ class AnnouncementManager:
             if not keys:
                 raise ValueError("لا يوجد منتج متاح للمعاينة.")
             key = keys[0]
-            values = self._product_data(key) or {}
-            return self._format(settings["templates"][kind], values), self._product_markup(key)
+            text = self._product_announcement_text(key)
+            return text or "", self._product_markup(key)
         if kind == "purchase_success":
             store = self.get_store_data_fn() or {}
             product_key = next(iter(store.keys()), "")
             product = store.get(product_key, {}) if product_key else {}
-            values = {
-                "product_name": product.get("name") or "اسم المنتج",
-                "package_name": "باقة تجريبية",
+            packages = product.get("packages") if isinstance(product, dict) else []
+            package = next((item for item in (packages or []) if isinstance(item, dict)), {})
+            sample_order = {
+                "product_key": product_key,
+                "package_key": package.get("id") or package.get("key") or "",
+                "package_name": package.get("label") or package.get("name") or "باقة تجريبية",
                 "quantity": 2,
-                "amount": "500 جنيه",
+                "total_amount": "500 جنيه",
             }
+            text, resolved_product_key = self._purchase_announcement_text(sample_order)
             markup = types.InlineKeyboardMarkup()
-            if product_key:
+            if resolved_product_key:
                 markup.add(types.InlineKeyboardButton(
                     str(settings["buttons"][kind])[:60],
-                    url=self._shop_url(product_key),
+                    url=self._shop_url(resolved_product_key),
                 ))
-            return self._format(settings["templates"][kind], values), markup
+            return text, markup
         values = {"amount": "500", "currency": "EGP"}
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(str(settings["buttons"][kind])[:60], url=self._api_url()))

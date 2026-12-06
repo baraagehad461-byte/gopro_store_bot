@@ -206,6 +206,9 @@ class GoProUpgradeTestCase(unittest.TestCase):
             wallet_credit_fn=lambda uid, amt, desc, ref: self.wallet_credits.append((uid, amt, desc, ref)),
             db_path=self.ext_db,
             legacy_db_path=self.legacy_db,
+            # The test exercises supplier failover and successful Telegram
+            # delivery; use a deterministic sender instead of a live bot.
+            delivery_send_fn=lambda uid, txt: True,
         )
 
         self.mock_primary_state = MockSupplierState()
@@ -345,7 +348,7 @@ class GoProUpgradeTestCase(unittest.TestCase):
             quantity=1, selling_price=550.0, payment_status="payment_confirmed", customer_user_id=101,
         )
         fo_res = self.ext.fulfillment.fulfill_order(failover_id)
-        self.assertTrue(fo_res["ok"])
+        self.assertTrue(fo_res["ok"], f"Expected safe failover to BackupSup, got: {fo_res!r}")
         self.assertEqual(fo_res["supplier_id"], s2)
         self.assertEqual(len(self.mock_backup_state.orders_received), 1)
 

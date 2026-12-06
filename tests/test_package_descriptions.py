@@ -138,9 +138,15 @@ class PackageDescriptionTestCase(unittest.TestCase):
         orig_answer = self.bot_main.bot.answer_callback_query
         orig_delete = self.bot_main.bot.delete_message
         orig_edit = self.bot_main.safe_edit_message_text
+        orig_require_subscription = self.bot_main.require_subscription
+        orig_track_user_activity = self.bot_main.track_user_activity
 
         self.bot_main.set_package_description(prod_key, pkg_id, "🎯 وصف خاص بالباقة <test>")
         try:
+            # This test exercises package rendering, not the live Telegram
+            # membership API. Keep the production subscription gate enabled.
+            self.bot_main.require_subscription = lambda *a, **kw: True
+            self.bot_main.track_user_activity = lambda *a, **kw: None
             self.bot_main.bot.answer_callback_query = lambda *a, **kw: None
             self.bot_main.bot.delete_message = lambda *a, **kw: None
             self.bot_main.bot.send_photo = lambda cid, photo, caption="", **kw: captured.append(caption)
@@ -162,6 +168,8 @@ class PackageDescriptionTestCase(unittest.TestCase):
             self.bot_main.bot.answer_callback_query = orig_answer
             self.bot_main.bot.delete_message = orig_delete
             self.bot_main.safe_edit_message_text = orig_edit
+            self.bot_main.require_subscription = orig_require_subscription
+            self.bot_main.track_user_activity = orig_track_user_activity
 
 
 if __name__ == "__main__":
