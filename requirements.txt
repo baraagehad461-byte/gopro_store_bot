@@ -1,4 +1,4 @@
-pyTelegramBotAPI>=4.26.0
+pyTelegramBotAPI>=4.38.0
 flask>=3.0.0
 requests>=2.31.0
 cryptography>=42.0.0
