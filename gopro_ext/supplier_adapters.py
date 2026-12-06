@@ -102,8 +102,9 @@ _DELIVERY_FIELD_PRIORITY = (
     "delivered_data", "delivered_content", "delivered_key", "credentials",
     "activation_codes", "activation_code", "redeem_code", "license_key",
     "activation_link", "redeem_link", "invite_link", "download_link",
-    "voucher_code", "voucher", "serial_key", "serial", "account_details",
-    "account_info", "login_details", "access_details", "key", "code",
+    "voucher_code", "voucher", "serial_key", "serial_number", "serial", "license",
+    "activation", "product_key", "subscription_code", "gift_card_code", "account_details",
+    "account_info", "login_details", "access_details",
 )
 _ENVELOPE_KEYS = frozenset({
     "data", "result", "order", "response", "payload", "output", "details",
@@ -572,9 +573,9 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         ])
         configured_status_path = ep.get("status_path") or rm.get("status_path")
         raw_status_value = first_json_value(data, [
-            configured_status_path, "status", "data.status", "order.status", "data.order.status",
-            "result.status", "result.order.status", "result.data.status", "response.status",
-            "response.data.status", "payload.status", "payload.order.status",
+            configured_status_path, "data.order.status", "order.status", "result.order.status",
+            "payload.order.status", "response.data.order.status", "result.data.status",
+            "data.status", "response.data.status", "response.status", "payload.status", "status",
         ])
         cost_val = first_json_value(data, [rm.get("cost_path"), "cost", "data.cost", "order.cost", "data.order.cost"])
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
@@ -656,9 +657,9 @@ class ConfigurableRestAdapter(BaseSupplierAdapter):
         rm = self.response_mapping
         configured_status_path = ep.get("status_path") or rm.get("status_path")
         raw_status_value = first_json_value(data, [
-            configured_status_path, "status", "data.status", "order.status", "data.order.status",
-            "result.status", "result.order.status", "result.data.status", "response.status",
-            "response.data.status", "payload.status", "payload.order.status",
+            configured_status_path, "data.order.status", "order.status", "result.order.status",
+            "payload.order.status", "response.data.order.status", "result.data.status",
+            "data.status", "response.data.status", "response.status", "payload.status", "status",
         ])
         delivery_path = ep.get("delivery_path") or rm.get("delivery_path")
         if is_nice_store(self.base_url):

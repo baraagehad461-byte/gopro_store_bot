@@ -93,6 +93,16 @@ class GenericSupplierDeliveryTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["delivery"], "KEY-200")
 
+
+    def test_nested_order_status_overrides_wrapper_success(self):
+        adapter = self.adapter()
+        payload = {"status": "success", "data": {"order": {
+            "status": "processing", "delivery_data": "NOT-YET-READY"}}}
+        with patch.object(adapter, "_request", return_value=(200, payload)):
+            result = adapter.create_order({"telegram_delivery": True})
+        self.assertEqual(result["status"], "processing")
+        self.assertEqual(result["raw_status"], "processing")
+
     def test_detects_nested_delivered_keys(self):
         adapter = self.adapter()
         payload = {"success": True, "response": {"result": {"order": {
