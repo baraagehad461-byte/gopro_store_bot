@@ -2839,6 +2839,206 @@ def handle_admin_reject(call):
     except Exception:
         pass
 
+
+# ================= Automated Public Announcements =================
+_ANNOUNCEMENT_LABELS = {
+    "product_available": "إعلانات توفر المنتجات",
+    "purchase_success": "إعلانات الشراء الناجح",
+    "balance_topup": "إعلانات شحن الرصيد",
+}
+_ANNOUNCEMENT_TARGETS = {"both": "الجروب والقناة", "group": "الجروب فقط", "channel": "القناة فقط"}
+
+
+def _announcement_center_markup():
+    settings = announcements.get_settings()
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    master = "🟢 الإعلانات مفعّلة" if settings.get("enabled", True) else "🔴 الإعلانات متوقفة"
+    markup.add(types.InlineKeyboardButton(master, callback_data="ann_toggle_master"))
+    for kind in ("product_available", "purchase_success", "balance_topup"):
+        item = settings["types"][kind]
+        state = "🟢" if item.get("enabled", True) else "🔴"
+        markup.add(
+            types.InlineKeyboardButton(f"{state} {_ANNOUNCEMENT_LABELS[kind]}", callback_data=f"ann_toggle:{kind}"),
+            types.InlineKeyboardButton(f"🎯 {_ANNOUNCEMENT_TARGETS.get(item.get('target'), 'الوجهة')}", callback_data=f"ann_target:{kind}"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("👁 معاينة", callback_data=f"ann_preview:{kind}"),
+            types.InlineKeyboardButton("🧪 اختبار الإرسال", callback_data=f"ann_test:{kind}"),
+        )
+        markup.add(
+            types.InlineKeyboardButton("✏️ تعديل نص الإعلان", callback_data=f"ann_template:{kind}"),
+            types.InlineKeyboardButton("🔘 تعديل نص الزر", callback_data=f"ann_button:{kind}"),
+        )
+    markup.add(
+        types.InlineKeyboardButton(f"⏱ فترة إعلان المنتجات: {settings.get('product_interval_minutes', 60)} دقيقة", callback_data="ann_interval"),
+        types.InlineKeyboardButton("📦 اختيار المنتجات", callback_data="ann_products"),
+    )
+    markup.add(
+        types.InlineKeyboardButton("📋 سجل الإرسال", callback_data="ann_log"),
+        types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main"),
+    )
+    return markup
+
+
+def _announcement_center_text():
+    settings = announcements.get_settings()
+    selected = "كل المنتجات" if settings.get("product_selection_mode") != "selected" else f"{len(settings.get('selected_product_keys') or [])} منتج محدد"
+    state = "مفعّل" if settings.get("enabled", True) else "متوقف"
+    return (
+        "📣 <b>مركز الإعلانات التلقائية</b>\n"
+        "━━━━━━━━━━━━━━━━━━━\n"
+        f"الحالة العامة: <b>{state}</b>\n"
+        f"إعلانات المنتجات: كل {settings.get('product_interval_minutes', 60)} دقيقة | {selected}\n\n"
+        "يمكنك تشغيل كل نوع إعلان بشكل مستقل، وتحديد وجهته، وتعديل النص والزر، ومعاينة الرسالة أو اختبار إرسالها.\n"
+        "إعلانات تغيير الأسعار غير مفعّلة ولا يتم إرسالها."
+    )
+
+
+def _announcement_products_markup():
+    settings = announcements.get_settings()
+    store = get_store_data() or {}
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    all_mode = settings.get("product_selection_mode") != "selected"
+    selected = set(settings.get("selected_product_keys") or [])
+    for key, product in store.items():
+        checked = all_mode or key in selected
+        prefix = "✅" if checked else "⬜"
+        label = str(product.get("name") or key)[:45]
+        markup.add(types.InlineKeyboardButton(f"{prefix} {label}", callback_data=f"ann_product:{key}"))
+    markup.add(types.InlineKeyboardButton("🌐 اختيار كل المنتجات", callback_data="ann_products_all"))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع لمركز الإعلانات", callback_data="ann_center"))
+    return markup
+
+
+def handle_announcement_admin_text(message, text):
+    uid = message.from_user.id
+    state = admin_action_states.get(uid, {})
+    action = state.get("action")
+    if action not in ("announcement_interval", "announcement_template", "announcement_button"):
+        return False
+    if text.lower() in ("/cancel", "cancel", "إلغاء"):
+        admin_action_states.pop(uid, None)
+        bot.reply_to(message, "تم إلغاء تعديل إعدادات الإعلانات.")
+        return True
+    try:
+        if action == "announcement_interval":
+            clean = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            if not clean.isdigit():
+                raise ValueError("أرسل عدد الدقائق بالأرقام فقط.")
+            announcements.set_interval(int(clean))
+            reply = f"✅ تم ضبط فترة نشر المنتجات على كل {int(clean)} دقيقة."
+        elif action == "announcement_template":
+            announcements.set_template(state.get("kind"), text)
+            reply = "✅ تم حفظ نص الإعلان. استخدم المعاينة للتأكد من شكله قبل الإرسال."
+        else:
+            announcements.set_button_text(state.get("kind"), text)
+            reply = "✅ تم حفظ نص الزر."
+        admin_action_states.pop(uid, None)
+        bot.reply_to(message, reply, reply_markup=_announcement_center_markup())
+    except ValueError as exc:
+        bot.reply_to(message, f"⚠️ {html.escape(str(exc))}")
+    return True
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "ann_center" or c.data.startswith("ann_"))
+@safe_callback
+def handle_announcement_callbacks(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "غير مصرح لك.", show_alert=True)
+        return
+    data = call.data or ""
+    uid = call.from_user.id
+    if data == "ann_center":
+        bot.answer_callback_query(call.id)
+        safe_edit_message_text(call, _announcement_center_text(), reply_markup=_announcement_center_markup())
+        return
+    if data == "ann_toggle_master":
+        announcements.toggle_master()
+        bot.answer_callback_query(call.id, "تم تحديث الحالة العامة.")
+        safe_edit_message_text(call, _announcement_center_text(), reply_markup=_announcement_center_markup())
+        return
+    if data.startswith("ann_toggle:"):
+        kind = data.split(":", 1)[1]
+        announcements.toggle_type(kind)
+        bot.answer_callback_query(call.id, "تم تحديث نوع الإعلان.")
+        safe_edit_message_text(call, _announcement_center_text(), reply_markup=_announcement_center_markup())
+        return
+    if data.startswith("ann_target:"):
+        kind = data.split(":", 1)[1]
+        settings = announcements.cycle_target(kind)
+        target = settings["types"][kind]["target"]
+        bot.answer_callback_query(call.id, f"وجهة الإرسال: {_ANNOUNCEMENT_TARGETS[target]}")
+        safe_edit_message_text(call, _announcement_center_text(), reply_markup=_announcement_center_markup())
+        return
+    if data == "ann_interval":
+        admin_action_states[uid] = {"action": "announcement_interval"}
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "⏱ أرسل فترة نشر إعلان المنتج بالدقائق (من 5 دقائق إلى 7 أيام). أرسل /cancel للإلغاء.")
+        return
+    if data == "ann_products":
+        bot.answer_callback_query(call.id)
+        safe_edit_message_text(call, "📦 <b>اختيار المنتجات التي تظهر في الإعلانات الدورية</b>\nاضغط على المنتج لتحديده أو إلغاء تحديده.", reply_markup=_announcement_products_markup())
+        return
+    if data == "ann_products_all":
+        announcements.select_all_products()
+        bot.answer_callback_query(call.id, "سيتم تدوير كل المنتجات المتاحة.")
+        safe_edit_message_text(call, "📦 تم اختيار كل المنتجات المتاحة للإعلانات الدورية.", reply_markup=_announcement_products_markup())
+        return
+    if data.startswith("ann_product:"):
+        key = data.split(":", 1)[1]
+        settings = announcements.get_settings()
+        all_mode = settings.get("product_selection_mode") != "selected"
+        selected = set(settings.get("selected_product_keys") or [])
+        currently_selected = all_mode or key in selected
+        announcements.set_product_selection(key, not currently_selected)
+        bot.answer_callback_query(call.id, "تم تحديث اختيار المنتج.")
+        safe_edit_message_text(call, "📦 <b>اختيار المنتجات التي تظهر في الإعلانات الدورية</b>\nاضغط على المنتج لتحديده أو إلغاء تحديده.", reply_markup=_announcement_products_markup())
+        return
+    if data.startswith("ann_template:"):
+        kind = data.split(":", 1)[1]
+        admin_action_states[uid] = {"action": "announcement_template", "kind": kind}
+        bot.answer_callback_query(call.id)
+        settings = announcements.get_settings()
+        bot.send_message(
+            call.message.chat.id,
+            "✏️ أرسل نص الإعلان الجديد كاملاً.\n"
+            "المتغيرات المتاحة: <code>{product_name}</code>، <code>{package_name}</code>، "
+            "<code>{price}</code>، <code>{availability}</code>، <code>{quantity}</code>، "
+            "<code>{amount}</code>، <code>{currency}</code>\n\n"
+            "النص الحالي:\n" + settings["templates"][kind],
+        )
+        return
+    if data.startswith("ann_button:"):
+        kind = data.split(":", 1)[1]
+        admin_action_states[uid] = {"action": "announcement_button", "kind": kind}
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, "🔘 أرسل النص الجديد للزر (حتى 60 حرفاً). أرسل /cancel للإلغاء.")
+        return
+    if data.startswith("ann_preview:"):
+        kind = data.split(":", 1)[1]
+        try:
+            preview_text, preview_markup = announcements.preview(kind)
+            bot.send_message(call.message.chat.id, "👁 <b>معاينة الإعلان</b>\n\n" + preview_text, reply_markup=preview_markup, disable_web_page_preview=True)
+            bot.answer_callback_query(call.id, "تم إرسال المعاينة في محادثتك.")
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
+        return
+    if data.startswith("ann_test:"):
+        kind = data.split(":", 1)[1]
+        try:
+            results = announcements.test_announcement(kind)
+            sent = sum(1 for result in results if result["status"] == "delivered")
+            failed = len(results) - sent
+            bot.answer_callback_query(call.id, f"تم الإرسال: {sent} | فشل: {failed}", show_alert=True)
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
+        return
+    if data == "ann_log":
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, announcements.delivery_log_text(), disable_web_page_preview=True)
+        return
+
+
 # ================= Admin Panel & Features =================
 def build_admin_main_keyboard():
     markup = types.InlineKeyboardMarkup(row_width=2)
