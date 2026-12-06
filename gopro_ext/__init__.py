@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from telebot.apihelper import ApiTelegramException
+from button_styles import delivery_copy_markup
 
 from .analytics import AnalyticsService
 from .central_wallet import CentralWalletService
@@ -52,6 +53,7 @@ def initialize_extensions(
 ) -> ExtensionRegistry:
     """Create and wire all isolated extension services."""
     has_core_message_templates = delivery_send_fn is not None
+    use_default_delivery = delivery_send_fn is None and bot is not None
     if delivery_send_fn is None and bot is not None:
         def send_protected_delivery(chat_id: int, text: str) -> Optional[bool]:
             try:
@@ -72,6 +74,15 @@ def initialize_extensions(
         central_wallet=central_wallet,
         delivery_send_fn=delivery_send_fn,
     )
+    if use_default_delivery:
+        def send_delivery_with_copy(chat_id, text, delivery_text):
+            markup = delivery_copy_markup(delivery_text)
+            try:
+                message = bot.send_message(chat_id, text, parse_mode="HTML", protect_content=True, reply_markup=markup)
+            except ApiTelegramException:
+                return False
+            return True if getattr(message, "message_id", None) else None
+        fulfillment.delivery_send_with_copy_fn = send_delivery_with_copy
     reconciler = BackgroundReconciler(fulfillment, interval_seconds=60)
     exported_api = ExportedAPIService(
         storage=storage,

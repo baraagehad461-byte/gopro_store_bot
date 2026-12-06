@@ -56,6 +56,7 @@ class FulfillmentEngine:
         self.get_admin_ids_fn = get_admin_ids_fn or (lambda: [])
         self.central_wallet = central_wallet
         self.delivery_send_fn = delivery_send_fn
+        self.delivery_send_with_copy_fn = None
 
     # ------------------------------------------------------------------
     # Admin Notification & Webhook Helpers
@@ -216,7 +217,10 @@ class FulfillmentEngine:
             price=order["selling_price"], delivery_data=delivery_text,
         )
         try:
-            result = self.delivery_send_fn(expected_user, message)
+            if self.delivery_send_with_copy_fn is not None:
+                result = self.delivery_send_with_copy_fn(expected_user, message, delivery_text)
+            else:
+                result = self.delivery_send_fn(expected_user, message)
         except Exception:
             result = None
         status = "completed" if result is True else ("delivery_failed" if result is False else "delivery_uncertain")

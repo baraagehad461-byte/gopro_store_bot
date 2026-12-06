@@ -12,7 +12,7 @@ from urllib.parse import quote_plus
 
 from telebot import types
 
-from button_styles import inline_button
+from button_styles import inline_button, delivery_copy_markup
 
 from .analytics import AnalyticsService
 from .central_wallet import FUNDING_MODE_LABELS, CentralWalletService
@@ -2037,19 +2037,51 @@ class ExtensionTelegramUI:
         @self.safe_callback
         def _cust_api_orders(call):
             uid = call.from_user.id
+            if call.message.chat.type != "private":
+                bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
+                return
             bot.answer_callback_query(call.id)
             client = self.exported_api.get_client_by_telegram_user(uid)
             if not client:
                 bot.send_message(call.message.chat.id, "⚠️ لا يوجد لديك حساب API مسجل.")
                 return
             orders = self.exported_api.get_client_orders(int(client["id"]), limit=12)
+            markup = types.InlineKeyboardMarkup(row_width=1)
             lines = ["📜 <b>آخر طلبات API الخاصة بك:</b>", "━━━━━━━━━━━━━━━━━━━"]
             if not orders:
                 lines.append("لا توجد طلبات مسجلة بعد.")
             for o in orders:
                 st = ORDER_STATUS_AR.get(o["order_status"], o["order_status"])
                 lines.append(f"• <code>#{o['order_ref']}</code> | {self._esc(o['local_product_key'])}/{self._esc(o['local_package_id'])} | {o['selling_price']} {self._esc(o['currency'])} | {st}")
-            bot.send_message(call.message.chat.id, "\n".join(lines))
+                markup.add(types.InlineKeyboardButton(f"📦 {o['order_ref']}", callback_data=f"cust_api_detail_{o['id']}"))
+            bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=markup)
+
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("cust_api_detail_"))
+        @self.safe_callback
+        def _cust_api_order_detail(call):
+            if call.message.chat.type != "private":
+                bot.answer_callback_query(call.id, "افتح المحادثة الخاصة.", show_alert=True)
+                return
+            client = self.exported_api.get_client_by_telegram_user(call.from_user.id)
+            oid = call.data.removeprefix("cust_api_detail_")
+            order = self.fulfillment.get_order(int(oid)) if oid.isdigit() else None
+            if not client or not order or order.get("api_client_id") != client["id"]:
+                bot.answer_callback_query(call.id, "الطلب غير متاح.", show_alert=True)
+                return
+            bot.answer_callback_query(call.id)
+            public = self.exported_api.serialize_order_for_client(order)
+            text = f"📦 <b>طلب {self._esc(public['order_id'])}</b>\nالحالة: {self._esc(public['status'])}"
+            payload = public.get("delivery")
+            if isinstance(payload, dict) and set(payload) == {"result"}:
+                payload = payload["result"]
+            delivery = self.fulfillment._delivery_text(payload)
+            if delivery:
+                text += f"\n\n📋 <b>بيانات التسليم:</b>\n<code>{self._esc(delivery)}</code>"
+            markup = delivery_copy_markup(delivery) if delivery else None
+            if markup is None:
+                markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton("🔙 طلباتي", callback_data="cust_api_orders"))
+            bot.send_message(call.message.chat.id, text, reply_markup=markup, protect_content=True)
 
         @bot.callback_query_handler(func=lambda c: c.data == "cust_api_txs")
         @self.safe_callback

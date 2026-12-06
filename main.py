@@ -2642,6 +2642,7 @@ def build_admin_main_keyboard():
         types.InlineKeyboardButton("⏳ مراجعة الطلبات المعلقة", callback_data="adm_view_pending"),
         types.InlineKeyboardButton("📊 إحصائيات المبيعات", callback_data="adm_view_stats")
     )
+    markup.add(types.InlineKeyboardButton("🔍 استعلام عن طلب", callback_data="adm_lookup_order"))
     markup.add(
         types.InlineKeyboardButton("📊 إحصائيات واستخدام الكوبونات", callback_data="adm_coupon_stats"),
         types.InlineKeyboardButton("🎟 إنشاء وحذف الكوبونات", callback_data="adm_view_coupons")
@@ -3474,6 +3475,16 @@ def handle_adm_export_coupons_file(call):
     bot.answer_callback_query(call.id, "تم التصدير بنجاح")
 
 # 6. Customer Profile Lookup
+@bot.callback_query_handler(func=lambda c: c.data == "adm_lookup_order")
+@safe_callback
+def handle_adm_lookup_order(call):
+    if not is_admin(call.from_user.id) or call.message.chat.type != "private":
+        bot.answer_callback_query(call.id, "غير مصرح أو استخدم المحادثة الخاصة.", show_alert=True)
+        return
+    admin_action_states[call.from_user.id] = {"action": "lookup_order_ref"}
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, "🔍 أرسل رقم الطلب مثل ORD-98581 أو مرجع المورد الخارجي، أو /cancel للإلغاء.")
+
 @bot.callback_query_handler(func=lambda c: c.data == "adm_lookup_customer")
 @safe_callback
 def handle_adm_lookup_customer_prompt(call):
@@ -4832,6 +4843,51 @@ def handle_admin_text_inputs(message):
 
     action = state.get("action")
     text = (message.text or "").strip()
+
+    if action == "lookup_order_ref":
+        if message.chat.type != "private":
+            return
+        ref = text.lstrip("#").strip()
+        if not ref or len(ref) > 100 or not ref.isprintable():
+            bot.reply_to(message, "أرسل رقم طلب صحيحاً.")
+            return
+        esc = lambda value: html.escape(str(value if value is not None else "—"))
+        with database_connection() as conn:
+            legacy = conn.execute("SELECT * FROM payment_requests WHERE order_ref = ? COLLATE NOCASE", (ref,)).fetchone()
+        matches = []
+        if _ext is not None:
+            with _ext.storage.connection() as conn:
+                exact = conn.execute("SELECT * FROM api_orders WHERE order_ref = ? COLLATE NOCASE", (ref,)).fetchone()
+                if exact:
+                    matches = [dict(exact)]
+                elif legacy:
+                    matches = [dict(row) for row in conn.execute("SELECT * FROM api_orders WHERE legacy_request_id = ? AND source = 'telegram' LIMIT 10", (legacy["id"],)).fetchall()]
+                else:
+                    matches = [dict(row) for row in conn.execute("SELECT * FROM api_orders WHERE external_order_id = ? COLLATE NOCASE LIMIT 10", (ref,)).fetchall()]
+        if not legacy and not matches:
+            bot.reply_to(message, "لم يتم العثور على الطلب. أرسل رقماً آخر أو /cancel.")
+            return
+        admin_action_states.pop(admin_id, None)
+        lines = ["🔍 <b>نتيجة الاستعلام عن الطلب</b>"]
+        if legacy:
+            lines.extend([f"🔢 الطلب: <code>{esc(legacy['order_ref'])}</code>",
+                          f"👤 العميل: <code>{esc(legacy['user_id'])}</code>",
+                          f"🛍 المنتج: {esc(legacy['product_key'])} / {esc(legacy['package_name'])}",
+                          f"💰 الإجمالي: {esc(legacy['total_amount'])}",
+                          f"📌 حالة الدفع المحلية: {esc(legacy['status'])}"])
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        for order in matches:
+            lines.extend(["", f"📦 <code>{esc(order['order_ref'])}</code>",
+                          f"🛍 {esc(order['product_name'] or order['local_product_key'])} / {esc(order['package_name'] or order['local_package_id'])}",
+                          f"💰 الإجمالي: {esc(order['selling_price'])} {esc(order['currency'])}",
+                          f"💳 الدفع: {esc(order['payment_status'])}",
+                          f"⚙️ التنفيذ: {esc(order['order_status'])}",
+                          f"🆔 مرجع المورد: <code>{esc(order['external_order_id'])}</code>"])
+            markup.add(types.InlineKeyboardButton(f"تفاصيل {order['order_ref']}", callback_data=f"ext_adm_ord_view_{order['id']}"))
+        markup.add(types.InlineKeyboardButton("🔍 استعلام آخر", callback_data="adm_lookup_order"))
+        markup.add(types.InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_back_to_main"))
+        bot.reply_to(message, "\n".join(lines), reply_markup=markup)
+        return
 
     if action == "rename_catalog_item":
         if message.chat.type != "private":
