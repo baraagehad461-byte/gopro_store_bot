@@ -50,6 +50,7 @@ def initialize_extensions(
     db_path: Optional[str] = None,
     legacy_db_path: Optional[str] = None,
     delivery_send_fn: Optional[Callable[[int, str], Optional[bool]]] = None,
+    announce_topup_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
 ) -> ExtensionRegistry:
     """Create and wire all isolated extension services."""
     has_core_message_templates = delivery_send_fn is not None
@@ -125,6 +126,7 @@ def initialize_extensions(
             save_user_state_fn=save_user_state_fn,
             format_currency_fn=format_currency_fn,
             has_core_message_templates=has_core_message_templates,
+            announce_topup_fn=announce_topup_fn,
         )
         telegram_ui.register_handlers()
 
