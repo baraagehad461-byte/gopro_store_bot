@@ -42,11 +42,14 @@ def make_connection(connection_id="business-connection-1", owner_id=5152178321,
 
 def make_message(text, chat_id=7001, connection_id="business-connection-1",
                  sender_id=7001, chat_type="private", is_bot=False,
-                 sender_business_bot=False):
+                 sender_business_bot=False, first_name="Customer",
+                 username="test_customer"):
     return SimpleNamespace(
         text=text,
         chat=SimpleNamespace(id=chat_id, type=chat_type),
-        from_user=SimpleNamespace(id=sender_id, is_bot=is_bot),
+        from_user=SimpleNamespace(
+            id=sender_id, is_bot=is_bot, first_name=first_name, username=username
+        ),
         business_connection_id=connection_id,
         sender_business_bot=sender_business_bot,
     )
@@ -189,6 +192,39 @@ class BusinessAutoReplyManagerTests(unittest.TestCase):
 
     def test_slash_commands_are_not_intercepted(self):
         self.manager.handle_business_message(make_message("/start"))
+        self.assertEqual(self.bot.messages, [])
+
+    def test_human_request_notifies_admin_and_replies_in_business_chat(self):
+        notices = []
+        manager = BusinessAutoReplyManager(
+            bot=self.bot,
+            get_store_data_fn=lambda: self.store,
+            settings_path=os.path.join(self.temp.name, "handoff_connection.json"),
+            allowed_owner_id=5152178321,
+            reply_cooldown_seconds=0,
+            notify_admin_fn=notices.append,
+        )
+        manager.handle_business_connection(make_connection())
+        manager.handle_business_message(make_message("عايز أكلم موظف", chat_id=7010))
+        self.assertEqual(len(notices), 1)
+        self.assertIn("طلب تدخل بشري", notices[0])
+        self.assertIn("@test_customer", notices[0])
+        self.assertIn("عايز أكلم موظف", notices[0])
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertIn("فريق GoPro Store", self.bot.messages[0]["text"])
+        self.assertEqual(self.bot.messages[0]["business_connection_id"], "business-connection-1")
+
+    def test_auto_reply_can_be_disabled_by_environment_configuration(self):
+        manager = BusinessAutoReplyManager(
+            bot=self.bot,
+            get_store_data_fn=lambda: self.store,
+            settings_path=os.path.join(self.temp.name, "disabled_connection.json"),
+            allowed_owner_id=5152178321,
+            enabled=False,
+            reply_cooldown_seconds=0,
+        )
+        manager.handle_business_connection(make_connection())
+        manager.handle_business_message(make_message("Canva", chat_id=7011))
         self.assertEqual(self.bot.messages, [])
 
     def test_connection_state_persists_and_is_scoped_to_owner(self):
