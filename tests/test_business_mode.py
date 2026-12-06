@@ -176,8 +176,12 @@ class BusinessAutoReplyManagerTests(unittest.TestCase):
         self.assertEqual(self.bot.messages, [])
 
     def test_connection_from_another_owner_is_rejected(self):
-        self.manager.handle_business_connection(make_connection(owner_id=999999))
-        self.manager.handle_business_message(make_message("Canva"))
+        self.manager.handle_business_connection(
+            make_connection(connection_id="foreign-connection", owner_id=999999)
+        )
+        self.manager.handle_business_message(
+            make_message("Canva", connection_id="foreign-connection")
+        )
         self.assertEqual(self.bot.messages, [])
 
     def test_group_messages_are_ignored(self):
