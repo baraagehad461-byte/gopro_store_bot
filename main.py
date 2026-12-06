@@ -28,10 +28,11 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 
 import telebot
-from telebot import types
+from telebot import types, util
 from button_styles import inline_button, reply_button, delivery_copy_markup
 from rich_text import capture, rich_suffix
 from gopro_ext.announcements import AnnouncementManager
+from gopro_ext.business_mode import BusinessAutoReplyManager
 
 try:
     from keep_alive import keep_alive
@@ -40,7 +41,9 @@ except ImportError:
         pass
 
 # ================= Configuration =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8891794386:AAGsDFvqhE-2OogWcbXDKhKQYnwTdB5Okho")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required. Configure it in the hosting environment.")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5152178321"))
 VODAFONE_CASH = os.getenv("VODAFONE_CASH", "01060348550")
 SUPPORT_WHATSAPP = "01220146907"
@@ -5956,6 +5959,20 @@ def setup_extensions():
 
 setup_extensions()
 
+# ================= Telegram Business Auto Replies =================
+BUSINESS_OWNER_ID = int(os.getenv("BUSINESS_OWNER_ID", str(ADMIN_ID)))
+BUSINESS_AUTO_REPLY_ENABLED = os.getenv("BUSINESS_AUTO_REPLY_ENABLED", "true").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+business_auto_reply = BusinessAutoReplyManager(
+    bot=bot,
+    get_store_data_fn=get_store_data,
+    settings_path=os.path.join(BASE_DIR, "business_connection.json"),
+    allowed_owner_id=BUSINESS_OWNER_ID,
+    enabled=BUSINESS_AUTO_REPLY_ENABLED,
+)
+business_auto_reply.register_handlers()
+
 # ================= Entry Point =================
 if __name__ == "__main__":
     print("=" * 60)
@@ -5969,4 +5986,5 @@ if __name__ == "__main__":
         keep_alive(api_service=_ext.exported_api)
     else:
         keep_alive()
-    bot.infinity_polling(skip_pending=True)
+    # Keep every existing update type and explicitly include Telegram Business updates.
+    bot.infinity_polling(skip_pending=True, allowed_updates=util.update_types)
