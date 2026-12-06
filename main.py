@@ -2929,7 +2929,7 @@ def _announcement_product_packages_markup(product_key):
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(types.InlineKeyboardButton("📣 إعلان المنتج بالكامل", callback_data=f"ann_detail_preview_full:{product_key}"))
     for package in product.get("packages", []) or []:
-        if not isinstance(package, dict):
+        if not isinstance(package, dict) or not package.get("available", True):
             continue
         package_id = str(package.get("id") or "")
         if not package_id:

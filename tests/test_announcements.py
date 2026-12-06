@@ -76,6 +76,8 @@ class AnnouncementManagerTests(unittest.TestCase):
         self.assertNotIn("private_user", text)
         self.assertNotIn("123456", text)
         self.assertNotIn("إجمالي المبيعات", text)
+        self.assertIn("عملية شراء جديدة تمت بنجاح", text)
+        self.assertIn("تم الشراء بنجاح", text)
 
     def test_detailed_product_ad_includes_live_description_and_package_prices(self):
         self.store["chatgpt"]["description"] = "وصف محدث للمنتج"
@@ -106,7 +108,7 @@ class AnnouncementManagerTests(unittest.TestCase):
     def test_automatic_product_ad_uses_description_and_package_summary(self):
         self.manager.announce_product("chatgpt")
         text = self.bot.messages[0][1]
-        self.assertIn("مميزات المنتج", text)
+        self.assertIn("تفاصيل المنتج", text)
         self.assertIn("Plus", text)
         self.assertIn("250 ج", text)
 

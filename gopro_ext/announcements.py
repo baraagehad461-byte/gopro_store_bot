@@ -326,6 +326,8 @@ class AnnouncementManager:
         product = store.get(product_key) if isinstance(store, dict) else None
         if not isinstance(product, dict):
             raise ValueError("المنتج غير موجود في المتجر.")
+        if not product.get("available", True):
+            raise ValueError("هذا المنتج غير متاح حالياً ولا يمكن نشر إعلان شراء له.")
         description = str(product.get("description") or "تواصل معنا لمعرفة تفاصيل المنتج ومميزاته.").strip()
         packages = self._available_packages(product)
         lines = [
