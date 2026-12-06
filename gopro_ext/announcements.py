@@ -556,6 +556,12 @@ class AnnouncementManager:
         template = self.get_settings()["templates"]["purchase_success"]
         text = self._format(template, values)
         extra = []
+        if "{package_name}" not in template:
+            extra.append(f"🎁 <b>الباقة المحددة:</b> {html.escape(str(resolved_package_name))}")
+        if "{quantity}" not in template:
+            extra.append(f"📦 <b>الكمية:</b> {html.escape(str(values['quantity']))}")
+        if "{amount}" not in template:
+            extra.append(f"💰 <b>قيمة الطلب:</b> {html.escape(str(values['amount']))}")
         if "{package_description}" not in template:
             extra.extend(["", "✨ <b>مميزات وتفاصيل الباقة:</b>", html.escape(str(values["package_description"])[:1300])])
         if "{product_description}" not in template and product_description:
@@ -608,25 +614,29 @@ class AnnouncementManager:
             if not keys:
                 raise ValueError("لا يوجد منتج متاح للمعاينة.")
             key = keys[0]
-            values = self._product_data(key) or {}
-            return self._format(settings["templates"][kind], values), self._product_markup(key)
+            text = self._product_announcement_text(key)
+            return text or "", self._product_markup(key)
         if kind == "purchase_success":
             store = self.get_store_data_fn() or {}
             product_key = next(iter(store.keys()), "")
             product = store.get(product_key, {}) if product_key else {}
-            values = {
-                "product_name": product.get("name") or "اسم المنتج",
-                "package_name": "باقة تجريبية",
+            packages = product.get("packages") if isinstance(product, dict) else []
+            package = next((item for item in (packages or []) if isinstance(item, dict)), {})
+            sample_order = {
+                "product_key": product_key,
+                "package_key": package.get("id") or package.get("key") or "",
+                "package_name": package.get("label") or package.get("name") or "باقة تجريبية",
                 "quantity": 2,
-                "amount": "500 جنيه",
+                "total_amount": "500 جنيه",
             }
+            text, resolved_product_key = self._purchase_announcement_text(sample_order)
             markup = types.InlineKeyboardMarkup()
-            if product_key:
+            if resolved_product_key:
                 markup.add(types.InlineKeyboardButton(
                     str(settings["buttons"][kind])[:60],
-                    url=self._shop_url(product_key),
+                    url=self._shop_url(resolved_product_key),
                 ))
-            return self._format(settings["templates"][kind], values), markup
+            return text, markup
         values = {"amount": "500", "currency": "EGP"}
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(str(settings["buttons"][kind])[:60], url=self._api_url()))
