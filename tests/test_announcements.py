@@ -1,0 +1,138 @@
+# -*- coding: utf-8 -*-
+import datetime
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from gopro_ext.announcements import AnnouncementManager
+
+
+class FakeBot:
+    def __init__(self):
+        self.messages = []
+
+    def get_me(self):
+        return SimpleNamespace(username="gopro_test_bot")
+
+    def send_message(self, chat_id, text, **kwargs):
+        self.messages.append((chat_id, text, kwargs))
+        return SimpleNamespace(message_id=len(self.messages))
+
+
+class AnnouncementManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.bot = FakeBot()
+        self.store = {
+            "chatgpt": {
+                "name": "ChatGPT Plus",
+                "available": True,
+                "packages": [{"id": "plus", "label": "Plus", "retail_price": "250 ج", "available": True}],
+            },
+            "capcut": {
+                "name": "CapCut",
+                "available": False,
+                "packages": [{"id": "year", "retail_price": "300 ج", "available": True}],
+            },
+        }
+        self.manager = AnnouncementManager(
+            bot=self.bot,
+            get_store_data_fn=lambda: self.store,
+            group_chat_id="@gopro_store_group",
+            channel_chat_id="@gopro_store_channel",
+            settings_path=os.path.join(self.temp.name, "announcements.json"),
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_product_announcement_targets_both_and_uses_deep_link(self):
+        results = self.manager.announce_product("chatgpt")
+        self.assertEqual([item["target"] for item in results], ["group", "channel"])
+        self.assertEqual(len(self.bot.messages), 2)
+        self.assertIn("ChatGPT Plus", self.bot.messages[0][1])
+        self.assertIn("250 ج", self.bot.messages[0][1])
+        self.assertEqual(
+            self.bot.messages[0][2]["reply_markup"].keyboard[0][0].url,
+            "https://t.me/gopro_test_bot?start=shop_chatgpt",
+        )
+
+    def test_purchase_announcement_contains_no_customer_identity(self):
+        results = self.manager.announce_purchase({
+            "product_key": "chatgpt",
+            "package_name": "Plus",
+            "quantity": 3,
+            "total_amount": "750 ج",
+            "user_id": 123456,
+            "customer_first_name": "Private Name",
+            "customer_username": "private_user",
+        })
+        self.assertEqual(len(results), 2)
+        text = self.bot.messages[0][1]
+        self.assertIn("3", text)
+        self.assertIn("750 ج", text)
+        self.assertNotIn("Private Name", text)
+        self.assertNotIn("private_user", text)
+        self.assertNotIn("123456", text)
+        self.assertNotIn("إجمالي المبيعات", text)
+
+    def test_topup_announcement_contains_only_amount_and_currency(self):
+        results = self.manager.announce_topup({
+            "amount": 500,
+            "currency": "EGP",
+            "telegram_user_id": 123456,
+            "client_name": "Private Name",
+        })
+        self.assertEqual(len(results), 2)
+        text = self.bot.messages[0][1]
+        self.assertIn("500", text)
+        self.assertIn("EGP", text)
+        self.assertNotIn("Private Name", text)
+        self.assertNotIn("123456", text)
+
+    def test_target_and_product_selection_controls(self):
+        self.manager.cycle_target("purchase_success")
+        self.assertEqual(self.manager.get_settings()["types"]["purchase_success"]["target"], "group")
+        self.manager.set_product_selection("chatgpt", False)
+        settings = self.manager.get_settings()
+        self.assertEqual(settings["product_selection_mode"], "selected")
+        self.assertEqual(settings["selected_product_keys"], ["capcut"])
+        self.manager.select_all_products()
+        self.assertEqual(self.manager.get_settings()["product_selection_mode"], "all")
+
+    def test_scheduler_waits_for_interval_and_rotates_available_products(self):
+        settings = self.manager.get_settings()
+        settings["last_product_announcement_at"] = "2026-12-06T10:00:00+00:00"
+        settings["product_interval_minutes"] = 60
+        self.manager._save(settings)
+        first = self.manager.run_scheduler_once(
+            now=datetime.datetime.fromisoformat("2026-12-06T10:30:00+00:00")
+        )
+        self.assertEqual(first, [])
+        second = self.manager.run_scheduler_once(
+            now=datetime.datetime.fromisoformat("2026-12-06T11:01:00+00:00")
+        )
+        self.assertEqual([item["target"] for item in second], ["group", "channel"])
+        self.assertEqual(len(self.bot.messages), 2)
+
+    def test_failed_delivery_is_logged(self):
+        class BrokenBot(FakeBot):
+            def send_message(self, chat_id, text, **kwargs):
+                raise RuntimeError("permission denied")
+
+        broken = BrokenBot()
+        manager = AnnouncementManager(
+            bot=broken,
+            get_store_data_fn=lambda: self.store,
+            group_chat_id="@gopro_store_group",
+            channel_chat_id="@gopro_store_channel",
+            settings_path=os.path.join(self.temp.name, "broken.json"),
+        )
+        results = manager.announce_topup({"amount": 100, "currency": "EGP"})
+        self.assertEqual([item["status"] for item in results], ["failed", "failed"])
+        self.assertIn("فشل الإرسال", manager.delivery_log_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
