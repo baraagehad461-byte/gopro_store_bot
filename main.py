@@ -2873,6 +2873,7 @@ def _announcement_center_markup():
         types.InlineKeyboardButton(f"⏱ فترة إعلان المنتجات: {settings.get('product_interval_minutes', 60)} دقيقة", callback_data="ann_interval"),
         types.InlineKeyboardButton("📦 اختيار المنتجات", callback_data="ann_products"),
     )
+    markup.add(types.InlineKeyboardButton("📚 الإعلانات التفصيلية للمنتجات والباقات", callback_data="ann_detailed"))
     markup.add(
         types.InlineKeyboardButton("📋 سجل الإرسال", callback_data="ann_log"),
         types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main"),
@@ -2890,7 +2891,9 @@ def _announcement_center_text():
         f"الحالة العامة: <b>{state}</b>\n"
         f"إعلانات المنتجات: كل {settings.get('product_interval_minutes', 60)} دقيقة | {selected}\n\n"
         "يمكنك تشغيل كل نوع إعلان بشكل مستقل، وتحديد وجهته، وتعديل النص والزر، ومعاينة الرسالة أو اختبار إرسالها.\n"
-        "إعلانات تغيير الأسعار غير مفعّلة ولا يتم إرسالها."
+        "من قسم الإعلانات التفصيلية يمكنك اختيار أي منتج أو باقة ونشر وصفها وسعرها الحاليين مباشرة.\n"
+        "أي تعديل على السعر أو الوصف أو الضمان في بيانات المتجر يظهر تلقائياً في الإعلان التالي.\n"
+        "لا يتم إرسال إشعارات مستقلة لتغيير الأسعار."
     )
 
 
@@ -2907,6 +2910,48 @@ def _announcement_products_markup():
         markup.add(types.InlineKeyboardButton(f"{prefix} {label}", callback_data=f"ann_product:{key}"))
     markup.add(types.InlineKeyboardButton("🌐 اختيار كل المنتجات", callback_data="ann_products_all"))
     markup.add(types.InlineKeyboardButton("🔙 رجوع لمركز الإعلانات", callback_data="ann_center"))
+    return markup
+
+
+def _announcement_detailed_products_markup():
+    store = get_store_data() or {}
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for key, product in store.items():
+        label = str(product.get("name") or key)[:48]
+        markup.add(types.InlineKeyboardButton(f"📦 {label}", callback_data=f"ann_detail_product:{key}"))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع لمركز الإعلانات", callback_data="ann_center"))
+    return markup
+
+
+def _announcement_product_packages_markup(product_key):
+    store = get_store_data() or {}
+    product = store.get(product_key, {}) if isinstance(store, dict) else {}
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("📣 إعلان المنتج بالكامل", callback_data=f"ann_detail_preview_full:{product_key}"))
+    for package in product.get("packages", []) or []:
+        if not isinstance(package, dict):
+            continue
+        package_id = str(package.get("id") or "")
+        if not package_id:
+            continue
+        label = str(package.get("label") or package.get("name") or package_id)[:45]
+        price = str(package.get("retail_price") or package.get("price") or "")
+        markup.add(types.InlineKeyboardButton(
+            f"🎁 {label} — {price}"[:60],
+            callback_data=f"ann_detail_preview_pkg:{product_key}:{package_id}",
+        ))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع لقائمة المنتجات", callback_data="ann_detailed"))
+    return markup
+
+
+def _announcement_publish_markup(action, product_key, package_id=None):
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    if action == "package":
+        callback = f"ann_detail_publish_pkg:{product_key}:{package_id}"
+    else:
+        callback = f"ann_detail_publish_full:{product_key}"
+    markup.add(types.InlineKeyboardButton("🚀 نشر الإعلان في الجروب والقناة", callback_data=callback))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع لاختيار الباقة", callback_data=f"ann_detail_product:{product_key}"))
     return markup
 
 
@@ -2951,6 +2996,87 @@ def handle_announcement_callbacks(call):
     if data == "ann_center":
         bot.answer_callback_query(call.id)
         safe_edit_message_text(call, _announcement_center_text(), reply_markup=_announcement_center_markup())
+        return
+    if data == "ann_detailed":
+        bot.answer_callback_query(call.id)
+        safe_edit_message_text(
+            call,
+            "📚 <b>الإعلانات التفصيلية</b>\n\nاختر المنتج الذي تريد نشر إعلان احترافي له. ستُسحب أحدث التفاصيل والأسعار من بيانات المتجر مباشرة.",
+            reply_markup=_announcement_detailed_products_markup(),
+        )
+        return
+    if data.startswith("ann_detail_product:"):
+        product_key = data.split(":", 1)[1]
+        store = get_store_data() or {}
+        product = store.get(product_key, {}) if isinstance(store, dict) else {}
+        if not product:
+            bot.answer_callback_query(call.id, "المنتج غير موجود.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        description = html.escape(str(product.get("description") or "لا يوجد وصف مسجل.")[:700])
+        safe_edit_message_text(
+            call,
+            f"🛍️ <b>{html.escape(str(product.get('name') or product_key))}</b>\n\n"
+            f"📝 <b>الوصف الحالي:</b>\n{description}\n\n"
+            "اختر إعلان المنتج بالكامل أو إحدى باقاته:",
+            reply_markup=_announcement_product_packages_markup(product_key),
+        )
+        return
+    if data.startswith("ann_detail_preview_full:"):
+        product_key = data.split(":", 1)[1]
+        try:
+            preview_text, preview_markup = announcements.preview_product_details(product_key)
+            bot.send_message(
+                call.message.chat.id,
+                "👁 <b>معاينة إعلان المنتج بالكامل</b>\n\n" + preview_text,
+                reply_markup=_announcement_publish_markup("product", product_key),
+                disable_web_page_preview=True,
+            )
+            bot.answer_callback_query(call.id, "راجع المعاينة ثم اضغط نشر الإعلان.")
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
+        return
+    if data.startswith("ann_detail_preview_pkg:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            bot.answer_callback_query(call.id, "بيانات الباقة غير مكتملة.", show_alert=True)
+            return
+        product_key, package_id = parts[1], parts[2]
+        try:
+            preview_text, preview_markup = announcements.preview_package(product_key, package_id)
+            bot.send_message(
+                call.message.chat.id,
+                "👁 <b>معاينة إعلان الباقة</b>\n\n" + preview_text,
+                reply_markup=_announcement_publish_markup("package", product_key, package_id),
+                disable_web_page_preview=True,
+            )
+            bot.answer_callback_query(call.id, "راجع المعاينة ثم اضغط نشر الإعلان.")
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
+        return
+    if data.startswith("ann_detail_publish_full:"):
+        product_key = data.split(":", 1)[1]
+        try:
+            results = announcements.announce_product_details(product_key)
+            sent = sum(1 for result in results if result["status"] == "delivered")
+            failed = len(results) - sent
+            bot.answer_callback_query(call.id, f"تم الإرسال: {sent} | فشل: {failed}", show_alert=True)
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
+        return
+    if data.startswith("ann_detail_publish_pkg:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            bot.answer_callback_query(call.id, "بيانات الباقة غير مكتملة.", show_alert=True)
+            return
+        product_key, package_id = parts[1], parts[2]
+        try:
+            results = announcements.announce_package(product_key, package_id)
+            sent = sum(1 for result in results if result["status"] == "delivered")
+            failed = len(results) - sent
+            bot.answer_callback_query(call.id, f"تم الإرسال: {sent} | فشل: {failed}", show_alert=True)
+        except Exception as exc:
+            bot.answer_callback_query(call.id, str(exc)[:180], show_alert=True)
         return
     if data == "ann_toggle_master":
         announcements.toggle_master()

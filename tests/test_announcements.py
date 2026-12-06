@@ -77,6 +77,39 @@ class AnnouncementManagerTests(unittest.TestCase):
         self.assertNotIn("123456", text)
         self.assertNotIn("إجمالي المبيعات", text)
 
+    def test_detailed_product_ad_includes_live_description_and_package_prices(self):
+        self.store["chatgpt"]["description"] = "وصف محدث للمنتج"
+        self.store["chatgpt"]["packages"][0]["retail_price"] = "275 جنيه"
+        results = self.manager.announce_product_details("chatgpt")
+        self.assertEqual([item["target"] for item in results], ["group", "channel"])
+        text = self.bot.messages[0][1]
+        self.assertIn("وصف محدث للمنتج", text)
+        self.assertIn("275 جنيه", text)
+        self.assertIn("الباقات والأسعار المتاحة", text)
+
+    def test_package_ad_includes_selected_package_details_and_current_price(self):
+        self.store["chatgpt"]["packages"][0]["desc"] = "ضمان شهر وتفعيل فوري"
+        self.store["chatgpt"]["packages"][0]["retail_price"] = "275 جنيه"
+        results = self.manager.announce_package("chatgpt", "plus")
+        self.assertEqual(len(results), 2)
+        text = self.bot.messages[0][1]
+        self.assertIn("Plus", text)
+        self.assertIn("ضمان شهر وتفعيل فوري", text)
+        self.assertIn("275 جنيه", text)
+        self.assertNotIn("275ج", text)
+
+    def test_unavailable_package_cannot_be_advertised(self):
+        self.store["chatgpt"]["packages"][0]["available"] = False
+        with self.assertRaises(ValueError):
+            self.manager.announce_package("chatgpt", "plus")
+
+    def test_automatic_product_ad_uses_description_and_package_summary(self):
+        self.manager.announce_product("chatgpt")
+        text = self.bot.messages[0][1]
+        self.assertIn("مميزات المنتج", text)
+        self.assertIn("Plus", text)
+        self.assertIn("250 ج", text)
+
     def test_topup_announcement_contains_only_amount_and_currency(self):
         results = self.manager.announce_topup({
             "amount": 500,
