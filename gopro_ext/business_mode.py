@@ -78,6 +78,7 @@ class BusinessAutoReplyManager:
         allowed_owner_id: int,
         enabled: bool = True,
         reply_cooldown_seconds: float = 1.5,
+        notify_admin_fn: Any = None,
     ) -> None:
         self.bot = bot
         self.get_store_data_fn = get_store_data_fn
@@ -85,6 +86,7 @@ class BusinessAutoReplyManager:
         self.allowed_owner_id = int(allowed_owner_id)
         self.enabled = bool(enabled)
         self.reply_cooldown_seconds = max(0.0, float(reply_cooldown_seconds))
+        self.notify_admin_fn = notify_admin_fn
         self._lock = threading.RLock()
         self._registered = False
         self._last_reply_at: Dict[int, float] = {}
@@ -204,6 +206,8 @@ class BusinessAutoReplyManager:
         reply_text, markup = self.build_reply(text)
         if not reply_text:
             return
+        if self._is_human_request(text):
+            self._notify_admin(message, text)
         try:
             self.bot.send_message(
                 chat_id=chat_id,
@@ -331,6 +335,31 @@ class BusinessAutoReplyManager:
         except Exception:
             markup = None
         return "\n".join(lines)[:3900], markup
+
+    @staticmethod
+    def _is_human_request(text: str) -> bool:
+        normalized = _normalize(text)
+        return any(_normalize(word) in normalized for word in _HUMAN_WORDS)
+
+    def _notify_admin(self, message: Any, customer_text: str) -> None:
+        if not callable(self.notify_admin_fn):
+            return
+        sender = _field(message, "from_user")
+        first_name = html.escape(str(_field(sender, "first_name", "") or "عميل"))
+        username = str(_field(sender, "username", "") or "").strip()
+        chat_id = _field(_field(message, "chat"), "id")
+        username_line = f"\\n👤 الحساب: @{html.escape(username)}" if username else ""
+        notice = (
+            "🆘 <b>طلب تدخل بشري — GoPro Store</b>\\n\\n"
+            f"👤 العميل: <b>{first_name}</b>{username_line}\\n"
+            f"🆔 معرف المحادثة: <code>{html.escape(str(chat_id))}</code>\\n"
+            f"💬 الرسالة: {html.escape(str(customer_text)[:500])}\\n\\n"
+            "افتح محادثة Telegram Business مع العميل للمتابعة."
+        )
+        try:
+            self.notify_admin_fn(notice)
+        except Exception as exc:
+            print(f"[Business] Could not notify the store admin ({type(exc).__name__}).", flush=True)
 
     def build_reply(self, text: str) -> Tuple[str, Any]:
         normalized = _normalize(text)
