@@ -772,6 +772,53 @@ class FulfillmentEngine:
     # ------------------------------------------------------------------
     # Individual Product Mapping CRUD & Preview
     # ------------------------------------------------------------------
+    @staticmethod
+    def _validated_priority(value: Any) -> int:
+        try:
+            if isinstance(value, bool) or str(value).strip() != str(int(value)) and not str(value).strip().isdecimal():
+                raise ValueError
+            priority = int(value)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("الأولوية يجب أن تكون عدداً صحيحاً موجباً.") from None
+        if not 1 <= priority <= 2147483647:
+            raise ValueError("الأولوية يجب أن تكون بين 1 و2147483647.")
+        return priority
+
+    @staticmethod
+    def _priority_rows(conn, product_key, package_id):
+        return conn.execute(
+            "SELECT id, priority FROM supplier_product_mappings "
+            "WHERE local_product_key = ? AND local_package_id = ? ORDER BY priority, id",
+            (product_key, package_id),
+        ).fetchall()
+
+    @classmethod
+    def _reserve_priority(cls, conn, product_key, package_id, requested, mapping_id=None):
+        """Reserve requested rank, swap the previous rank where possible, and repair legacy ties atomically."""
+        rows = cls._priority_rows(conn, product_key, package_id)
+        current = next((int(r["priority"]) for r in rows if r["id"] == mapping_id), None)
+        siblings = [r for r in rows if r["id"] != mapping_id]
+        used = {requested}
+        pending = []
+        for row in siblings:
+            rank = int(row["priority"])
+            if rank > 0 and rank not in used:
+                used.add(rank)
+            else:
+                pending.append(row)
+        changed = []
+        for row in pending:
+            rank = current if current is not None and current > 0 and current not in used else 1
+            while rank in used:
+                rank += 1
+            used.add(rank)
+            conn.execute(
+                "UPDATE supplier_product_mappings SET priority = ?, updated_at = ? WHERE id = ?",
+                (rank, utc_now_iso(), row["id"]),
+            )
+            changed.append({"mapping_id": row["id"], "old_priority": row["priority"], "new_priority": rank})
+        return changed
+
     def create_mapping(
         self,
         *,
@@ -796,8 +843,10 @@ class FulfillmentEngine:
     ) -> int:
         if external_url:
             external_url = validate_external_url(external_url)
+        priority = self._validated_priority(priority)
         now = utc_now_iso()
-        with self.storage.connection() as conn:
+        with self.storage.immediate_transaction() as conn:
+            changed = self._reserve_priority(conn, local_product_key, local_package_id, priority)
             cursor = conn.execute(
                 """
                 INSERT INTO supplier_product_mappings (
@@ -835,7 +884,7 @@ class FulfillmentEngine:
 
         self.storage.add_audit_log(
             "admin", actor_id, "mapping_created", "mapping", mapping_id,
-            details={"supplier_id": supplier_id, "local_product": local_product_key, "local_package": local_package_id},
+            details={"supplier_id": supplier_id, "local_product": local_product_key, "local_package": local_package_id, "priority": priority, "reordered": changed},
         )
         return mapping_id
 
@@ -863,9 +912,16 @@ class FulfillmentEngine:
             return True
         updates["updated_at"] = utc_now_iso()
         sql = ", ".join(f"{k} = ?" for k in updates.keys())
-        with self.storage.connection() as conn:
+        reordered = []
+        with self.storage.immediate_transaction() as conn:
+            current = conn.execute("SELECT local_product_key, local_package_id FROM supplier_product_mappings WHERE id = ?", (mapping_id,)).fetchone()
+            if not current:
+                return False
+            if "priority" in updates:
+                updates["priority"] = self._validated_priority(updates["priority"])
+                reordered = self._reserve_priority(conn, current["local_product_key"], current["local_package_id"], updates["priority"], mapping_id)
             conn.execute(f"UPDATE supplier_product_mappings SET {sql} WHERE id = ?", tuple(list(updates.values()) + [mapping_id]))
-        self.storage.add_audit_log("admin", actor_id, "mapping_updated", "mapping", mapping_id, details={"keys": list(updates.keys())})
+        self.storage.add_audit_log("admin", actor_id, "mapping_updated", "mapping", mapping_id, details={"keys": list(updates.keys()), "reordered": reordered})
         return True
 
     def delete_mapping(self, mapping_id: int, actor_id: Any = "system") -> bool:
