@@ -4048,8 +4048,10 @@ def handle_adm_customer_shortcut(call):
     if not is_admin(call.from_user.id):
         return
     target_id = int(call.data.replace("adm_cust_", ""))
-    report, _ = generate_customer_report_detailed(target_id)
+    report, found = generate_customer_report_detailed(target_id)
     markup = types.InlineKeyboardMarkup()
+    if found:
+        markup.add(types.InlineKeyboardButton("💬 مراسلة العميل", url=f"tg://user?id={found}"))
     markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_back_to_main"))
     bot.send_message(call.message.chat.id, report, reply_markup=markup)
 
@@ -4060,10 +4062,10 @@ def generate_customer_report_detailed(query):
 
     with database_connection() as conn:
         if query.isdigit():
-            target_uid = int(query)
-            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (target_uid,)).fetchone()
+            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (int(query),)).fetchone()
             if user_row:
                 user_record = dict(user_row)
+                target_uid = int(query)
         else:
             clean_u = query.lstrip("@").lower()
             user_row = conn.execute("SELECT * FROM users WHERE LOWER(username) = ?", (clean_u,)).fetchone()
@@ -4148,6 +4150,7 @@ def generate_customer_report_detailed(query):
     role = get_user_role(target_uid)
     badge = role_badge_display(role)
 
+    user_record = user_record or {}
     first_n = user_record.get("first_name") or "عميل"
     last_n = user_record.get("last_name") or ""
     full_name = f"{first_n} {last_n}".strip()
@@ -4182,7 +4185,7 @@ def generate_customer_report_detailed(query):
         "━━━━━━━━━━━━━━━━━━━\n"
         f"📋 <b>آخر الطلبات:</b>\n{history_text}"
     )
-    return report_text, True
+    return report_text, target_uid
 
 def generate_customer_report(user_id=None, username=None):
     query = str(user_id) if user_id is not None else (str(username) if username else "")
@@ -5662,6 +5665,7 @@ def handle_admin_text_inputs(message):
             return
 
         admin_action_states.pop(admin_id, None)
+        markup.add(types.InlineKeyboardButton("💬 مراسلة العميل", url=f"tg://user?id={found}"))
         markup.add(
             types.InlineKeyboardButton("🔍 بحث جديد", callback_data="adm_lookup_customer"),
             types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main")
