@@ -70,13 +70,15 @@ user_states = {}
 admin_action_states = {}
 
 # Cache only successful membership checks for read-only navigation.
-# Purchase, payment, referral eligibility and explicit verification stay live.
+# Pre-payment checkout navigation may reuse the same short successful check.
+# Payment, receipt, referral eligibility and explicit verification stay live.
 _NAVIGATION_CALLBACKS = frozenset({
     "handle_back_to_products_callback", "handle_history_page",
     "handle_support_callback", "handle_my_account_info_callback",
     "handle_refresh_wallet", "handle_adm_back_to_main", "handle_adm_view_stats",
     "handle_adm_view_pending", "handle_notification_my_orders",
 })
+_CHECKOUT_NAVIGATION_CALLBACKS = frozenset({"handle_buy_click", "handle_quantity_click", "handle_use_coupon_click"})
 _membership_cache = OrderedDict()
 _membership_cache_lock = threading.Lock()
 _MEMBERSHIP_TTL = 25
@@ -96,17 +98,19 @@ def safe_callback(func):
     def wrapper(call):
         started = time.monotonic()
         checked = started
+        tracked = started
         navigation = func.__name__ in _NAVIGATION_CALLBACKS
         try:
             user_id = call.from_user.id
             if not require_subscription(user_id, call.message.chat.id if call.message else user_id,
-                                        call=call, cached_navigation=navigation):
+                                        call=call, cached_navigation=navigation or func.__name__ in _CHECKOUT_NAVIGATION_CALLBACKS):
                 return
             checked = time.monotonic()
             if navigation:
                 ack_navigation(call)
             # Keep exact referral activity and analytics behavior.
             track_user_activity(call.from_user)
+            tracked = time.monotonic()
             func(call)
         except Exception:
             print(f"Error in callback handler {func.__name__}")
@@ -121,7 +125,7 @@ def safe_callback(func):
         finally:
             elapsed = time.monotonic() - started
             if elapsed >= 1.0:
-                print(f"Slow callback {func.__name__}: total={elapsed:.2f}s membership={checked-started:.2f}s", flush=True)
+                print(f"Slow callback {func.__name__}: total={elapsed:.2f}s membership={checked-started:.2f}s activity={max(0,tracked-checked):.2f}s handler={max(0,time.monotonic()-tracked):.2f}s", flush=True)
     wrapper.__name__ = func.__name__
     return wrapper
 
@@ -709,8 +713,20 @@ def get_user_pending_wallet_usage(user_id, exclude_request_id=None):
 
 def get_user_available_wallet_balance(user_id, current_request_id=None):
     """الرصيد المتاح للاستخدام الفوري (الرصيد الكلي مطروحاً منه أي حجوزات معلقة)"""
-    total = get_user_wallet_balance(user_id)
-    pending = get_user_pending_wallet_usage(user_id, exclude_request_id=current_request_id)
+    with database_connection() as conn:
+        row = conn.execute("SELECT balance FROM user_wallets WHERE user_id = ?", (user_id,)).fetchone()
+        total = Decimal(str(row["balance"])) if row else Decimal("0.0")
+        query = """
+            SELECT COALESCE(SUM(wallet_used), 0) AS reserved FROM payment_requests
+            WHERE user_id = ?
+              AND status IN ('awaiting_quantity', 'awaiting_custom_qty', 'awaiting_coupon', 'awaiting_coupon_code', 'awaiting_wallet', 'awaiting_receipt', 'awaiting_phone', 'awaiting_email', 'awaiting_admin')
+        """
+        params = [user_id]
+        if current_request_id:
+            query += " AND id != ?"
+            params.append(current_request_id)
+        row = conn.execute(query, tuple(params)).fetchone()
+        pending = Decimal(str(row["reserved"])) if row else Decimal("0.0")
     avail = total - pending
     return max(Decimal("0.0"), avail)
 
@@ -1809,12 +1825,12 @@ def handle_buy_click(call):
         f"💰 سعر القطعة: <b>{state['unit_price']}</b>\n\n"
         "👇 حدد الكمية المطلوبة بالضغط على الأزرار:"
     )
+    ack_navigation(call)
     bot.send_message(
         call.message.chat.id,
         text,
         reply_markup=build_quantity_keyboard(state["request_id"])
     )
-    bot.answer_callback_query(call.id)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("cancel_order_"))
 @safe_callback
@@ -1848,13 +1864,13 @@ def handle_quantity_click(call):
     if qty_choice == "custom":
         state["step"] = "awaiting_custom_qty"
         save_db_user_state(user_id, state)
+        ack_navigation(call)
         bot.send_message(call.message.chat.id, "🔢 اكتب الكمية المطلوبة بالأرقام (مثال: 4 أو 15):")
-        bot.answer_callback_query(call.id)
         return
 
     quantity = int(qty_choice)
+    ack_navigation(call)
     proceed_with_quantity(user_id, state, quantity, call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id)
 
 def proceed_with_quantity(user_id, state, quantity, chat_id, message_id=None):
     unit_amt = Decimal(str(state["unit_amount"]))
@@ -1904,8 +1920,8 @@ def handle_use_coupon_click(call):
 
     state["step"] = "awaiting_coupon_code"
     save_db_user_state(user_id, state)
+    ack_navigation(call)
     bot.send_message(call.message.chat.id, "🎟 أرسل كود الخصم الآن في رسالة:")
-    bot.answer_callback_query(call.id)
 
 def proceed_after_coupon_step(user_id, state, chat_id, message_id=None):
     if _ext is not None and _ext.telegram_ui is not None:
@@ -2344,7 +2360,13 @@ def handle_text_messages(message):
         if text.startswith("/skip"):
             proceed_after_coupon_step(user_id, state, message.chat.id)
             return
-        apply_coupon_to_order(user_id, state, text, message.chat.id)
+        coupon_started = time.monotonic()
+        try:
+            apply_coupon_to_order(user_id, state, text, message.chat.id)
+        finally:
+            elapsed = time.monotonic() - coupon_started
+            if elapsed >= 1.0:
+                print(f"Slow checkout coupon: handler={elapsed:.2f}s", flush=True)
         return
 
     # Step: receipt awaiting reminder
