@@ -279,6 +279,32 @@ class GoProUpgradeTestCase(unittest.TestCase):
         self.assertTrue(verify_webhook_signature("whsec_test", ts, body, sig, now_ts=ts))
         self.assertFalse(verify_webhook_signature("whsec_test", ts - 1000, body, sig, now_ts=ts))
 
+    def test_supplier_priority_swap_and_uniqueness_per_package(self):
+        svc = self.ext.fulfillment
+        s1 = self._create_supplier("RankPrimary", self.primary_url, timeout_s=3)
+        s2 = self._create_supplier("RankBackup", self.backup_url, timeout_s=3)
+        def add(supplier, package, rank, selector):
+            return svc.create_mapping(supplier_id=supplier, local_product_key="canva_test",
+                local_package_id=package, selector_type="product_id",
+                external_selector_value=selector, priority=rank)
+        m1 = add(s1, "canva_1y", 1, "first")
+        m2 = add(s2, "canva_1y", 2, "second")
+        other = add(s1, "different_package", 1, "other")
+        self.assertTrue(svc.update_mapping(m2, {"priority": 1}))
+        self.assertEqual(svc.get_mapping(m1)["priority"], 2)
+        self.assertEqual(svc.get_mapping(m2)["priority"], 1)
+        self.assertEqual(svc.get_mapping(other)["priority"], 1)
+        svc.update_mapping(m2, {"priority": 3})
+        self.assertEqual(svc.get_mapping(m2)["priority"], 3)
+        with self.assertRaises(ValueError):
+            svc.update_mapping(m2, {"priority": 0})
+        m3 = add(s1, "canva_1y", 2, "third")
+        self.assertEqual(svc.get_mapping(m3)["priority"], 2)
+        rows = svc.list_mappings(local_product_key="canva_test", local_package_id="canva_1y")
+        self.assertEqual(len({row["priority"] for row in rows}), len(rows))
+        self.assertEqual(len(self.mock_primary_state.orders_received), 0)
+        self.assertEqual(len(self.mock_backup_state.orders_received), 0)
+
     def test_supplier_mapping_cost_guardrail_timeout_and_backup_failover(self):
         s1 = self._create_supplier("PrimarySup", self.primary_url, timeout_s=3)
         s2 = self._create_supplier("BackupSup", self.backup_url, timeout_s=3)
