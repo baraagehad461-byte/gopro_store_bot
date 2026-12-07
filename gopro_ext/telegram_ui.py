@@ -614,6 +614,7 @@ class ExtensionTelegramUI:
             types.InlineKeyboardButton("✏️ تعديل التكلفة والحدود", callback_data=f"ext_adm_map_cost_{mapping_id}"),
             types.InlineKeyboardButton("⚡ تغيير الاستراتيجية", callback_data=f"ext_adm_map_strat_{mapping_id}"),
         )
+        markup.add(types.InlineKeyboardButton(f"🔢 تعديل الأولوية ({m['priority']})", callback_data=f"ext_adm_map_rank_{mapping_id}"))
         markup.add(
             types.InlineKeyboardButton("🔌 فصل المورد بأمان", callback_data=f"ext_adm_map_del_{mapping_id}"),
             types.InlineKeyboardButton("🔙 رجوع", callback_data="ext_adm_mappings_0"),
@@ -1409,6 +1410,22 @@ class ExtensionTelegramUI:
             markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data=f"ext_adm_map_view_{mid}"))
             self.safe_edit(call, "⚡ <b>اختر استراتيجية اختيار المورد لهذا المنتج:</b>", reply_markup=markup)
 
+        @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_map_rank_"))
+        @self.safe_callback
+        def _adm_map_rank(call):
+            if self._deny_non_admin(call):
+                return
+            mid = int(call.data.split("_")[-2] if call.data.startswith("ext_adm_map_setst_") else call.data.split("_")[-1])
+            m = self.fulfillment.get_mapping(mid)
+            if not m:
+                bot.answer_callback_query(call.id, "الربط غير موجود.", show_alert=True)
+                return
+            siblings = self.fulfillment.list_mappings(local_product_key=m["local_product_key"], local_package_id=m["local_package_id"])
+            ranks = "\n".join(f"• {self._esc(row['supplier_name'])}: {row['priority']}" for row in siblings)
+            self.admin_states[call.from_user.id] = {"action": "ext_map_edit_priority", "mapping_id": mid}
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, f"🔢 <b>تعديل الأولوية</b>\n\n{ranks}\n\nأرسل رقم الأولوية الجديد (1 هو الأعلى). إذا كان الرقم مستخدماً سيتم تبديل الأولويتين تلقائياً. /cancel للإلغاء.")
+
         @bot.callback_query_handler(func=lambda c: c.data.startswith("ext_adm_map_setst_"))
         @self.safe_callback
         def _adm_map_setst(call):
@@ -1422,6 +1439,9 @@ class ExtensionTelegramUI:
                 # Apply strategy uniformly across sibling mappings of same local product+package
                 for sib in self.fulfillment.list_mappings(local_product_key=m["local_product_key"], local_package_id=m["local_package_id"]):
                     self.fulfillment.update_mapping(sib["id"], {"selection_strategy": strat}, actor_id=call.from_user.id)
+            if m and strat == "priority":
+                _adm_map_rank(call)
+                return
             bot.answer_callback_query(call.id, "تم تحديث الاستراتيجية.")
             self.show_mapping_detail(call, mid)
 
@@ -2589,6 +2609,25 @@ class ExtensionTelegramUI:
                 actor_id=admin_id,
             )
             self.bot.reply_to(message, f"✅ تم ربط المنتج المحلي بنجاح (ربط #{mid}) دون تعديل أي بيانات محلية.")
+            return True
+
+        if action == "ext_map_edit_priority":
+            mid = state["mapping_id"]
+            try:
+                rank = self.fulfillment._validated_priority(text)
+                if not self.fulfillment.update_mapping(mid, {"priority": rank}, actor_id=admin_id):
+                    self.admin_states.pop(admin_id, None)
+                    self.bot.reply_to(message, "الربط غير موجود.")
+                    return True
+            except ValueError as exc:
+                self.bot.reply_to(message, self._esc(str(exc)))
+                return True
+            self.admin_states.pop(admin_id, None)
+            m = self.fulfillment.get_mapping(mid)
+            siblings = self.fulfillment.list_mappings(local_product_key=m["local_product_key"], local_package_id=m["local_package_id"]) if m else []
+            ranks = "\n".join(f"• {self._esc(row['supplier_name'])}: {row['priority']}" for row in siblings)
+            markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("🔙 تفاصيل الربط", callback_data=f"ext_adm_map_view_{mid}"))
+            self.bot.reply_to(message, f"✅ تم حفظ الأولوية: <b>{rank}</b>\n\nالترتيب الحالي:\n{ranks}", reply_markup=markup)
             return True
 
         if action == "ext_map_edit_cost":
