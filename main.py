@@ -5749,6 +5749,7 @@ def handle_admin_text_inputs(message):
                 admin_action_states.pop(admin_id, None)
                 bot.reply_to(message, "الكوبون غير موجود.")
                 return
+            converting = "scoped_discounts" not in coupon
             rules = coupon.setdefault("scoped_discounts", _legacy_coupon_rules(coupon, get_store_data()))
             entry = rules.setdefault(product, {"packages": {}})
             if package is None:
@@ -5756,7 +5757,8 @@ def handle_admin_text_inputs(message):
                     rules.pop(product, None)
                 else:
                     entry["default"] = float(amount)
-                    entry["packages"] = {}
+                    if converting:
+                        entry["packages"] = {}
             elif remove:
                 entry.setdefault("packages", {}).pop(package, None)
                 if "default" in entry:
@@ -5774,9 +5776,14 @@ def handle_admin_text_inputs(message):
             return
 
         code = parts[0].upper()
+        if not code or code in get_coupons():
+            bot.reply_to(message, "الكود موجود بالفعل أو غير صالح. استخدم تعديل الكوبون.")
+            return
         influencer = parts[1]
         try:
             discount = float(parts[2].replace("ج", "").strip())
+            if not Decimal(str(discount)).is_finite() or discount <= 0:
+                raise ValueError()
         except ValueError:
             bot.reply_to(message, "⚠️ قيمة الخصم يجب أن تكون رقماً.")
             return
