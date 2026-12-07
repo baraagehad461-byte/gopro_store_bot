@@ -2028,40 +2028,52 @@ def apply_coupon_to_order(user_id, state, code, chat_id):
         bot.send_message(chat_id, "⚠️ كود الخصم غير صالح أو منتهي الصلاحية.\nيمكنك كتابة كود آخر أو إرسال /skip للمتابعة بدون كود.")
         return
 
+    if coupon.get("allowed_user_id") is not None and str(coupon["allowed_user_id"]) != str(user_id):
+        bot.send_message(chat_id, "⚠️ هذا الكوبون مخصص لعميل آخر. أرسل كود آخر أو /skip.")
+        return
+
     max_uses = coupon.get("max_uses", 999999)
     used_count = coupon.get("used_count", 0)
     if used_count >= max_uses:
         bot.send_message(chat_id, "⚠️ تم الوصول للحد الأقصى لاستخدام هذا الكود.\nأرسل كود آخر أو /skip للمتابعة.")
         return
 
-    applicable_products = coupon.get("applicable_products")
-    if applicable_products and state.get("product_key") not in applicable_products:
-        bot.send_message(chat_id, "⚠️ عذراً، هذا الكوبون غير متاح لهذا المنتج!\nأرسل كود آخر أو /skip للمتابعة.")
-        return
-
-    # Check tier-level restrictions
-    applicable_tiers = coupon.get("applicable_tiers")
-    if applicable_tiers:
-        current_tier_key = f"{state.get('product_key')}_{state.get('package_key')}"
-        if current_tier_key not in applicable_tiers:
-            bot.send_message(chat_id, "⚠️ عذراً، هذا الكوبون غير متاح لهذه الباقة!\nأرسل كود آخر أو /skip للمتابعة.")
+    if "scoped_discounts" in coupon:
+        amount = coupon_rule_value(coupon, state.get("product_key"), state.get("package_key"))
+        if amount is None or Decimal(str(amount)) <= 0:
+            bot.send_message(chat_id, "⚠️ هذا الكوبون غير متاح لهذه الباقة. أرسل كود آخر أو /skip.")
+            return
+        discount = Decimal(str(amount)) * Decimal(str(state["quantity"]))
+    else:
+        applicable_products = coupon.get("applicable_products")
+        if applicable_products and state.get("product_key") not in applicable_products:
+            bot.send_message(chat_id, "⚠️ عذراً، هذا الكوبون غير متاح لهذا المنتج!\nأرسل كود آخر أو /skip للمتابعة.")
             return
 
-    # Calculate discount
-    pkg_key = state.get("package_key")
-    pkg_discounts = coupon.get("package_discounts", {})
-    fixed_discount = Decimal(str(coupon.get("fixed_discount", 0)))
-    
-    discount = Decimal("0")
-    if pkg_key and pkg_key in pkg_discounts:
-        discount = Decimal(str(pkg_discounts[pkg_key])) * Decimal(str(state["quantity"]))
-    elif fixed_discount > 0:
-        discount = fixed_discount * Decimal(str(state["quantity"]))
-    else:
-        discount = Decimal("20") * Decimal(str(state["quantity"]))
+        # Check tier-level restrictions
+        applicable_tiers = coupon.get("applicable_tiers")
+        if applicable_tiers:
+            current_tier_key = f"{state.get('product_key')}_{state.get('package_key')}"
+            if current_tier_key not in applicable_tiers:
+                bot.send_message(chat_id, "⚠️ عذراً، هذا الكوبون غير متاح لهذه الباقة!\nأرسل كود آخر أو /skip للمتابعة.")
+                return
+
+        # Calculate discount
+        pkg_key = state.get("package_key")
+        pkg_discounts = coupon.get("package_discounts", {})
+        fixed_discount = Decimal(str(coupon.get("fixed_discount", 0)))
+        
+        discount = Decimal("0")
+        if pkg_key and pkg_key in pkg_discounts:
+            discount = Decimal(str(pkg_discounts[pkg_key])) * Decimal(str(state["quantity"]))
+        elif fixed_discount > 0:
+            discount = fixed_discount * Decimal(str(state["quantity"]))
+        else:
+            discount = Decimal("20") * Decimal(str(state["quantity"]))
 
     current_total = Decimal(str(state["total_amount"]))
-    final_total = max(Decimal("0"), current_total - discount)
+    discount = min(current_total, max(Decimal("0"), discount))
+    final_total = current_total - discount
 
     state["discount_amount"] = float(discount)
     state["coupon_code"] = code_upper
@@ -3523,8 +3535,88 @@ def handle_adm_view_coupons(call):
         types.InlineKeyboardButton("➕ إنشاء كوبون جديد", callback_data="adm_coupon_create"),
         types.InlineKeyboardButton("🗑 حذف كوبون", callback_data="adm_coupon_delete")
     )
+    markup.add(types.InlineKeyboardButton("✏️ تعديل خصومات كوبون", callback_data="adm_coupon_edit"))
     markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_back_to_main"))
     safe_edit_message_text(call, text, reply_markup=markup)
+
+def coupon_rule_value(coupon, product_key, package_key):
+    """New scoped rules override legacy restrictions only when explicitly configured."""
+    if "scoped_discounts" not in coupon:
+        return None
+    rules = coupon["scoped_discounts"]
+    product = rules.get(product_key, {})
+    return product.get("packages", {}).get(package_key, product.get("default"))
+
+
+def _legacy_coupon_rules(coupon, store):
+    rules = {}
+    for product_key, product in store.items():
+        if coupon.get("applicable_products") and product_key not in coupon["applicable_products"]:
+            continue
+        for pkg in product.get("packages", []):
+            pkg_id = pkg["id"]
+            if coupon.get("applicable_tiers") and f"{product_key}_{pkg_id}" not in coupon["applicable_tiers"]:
+                continue
+            amount = coupon.get("package_discounts", {}).get(pkg_id, coupon.get("fixed_discount") or 20)
+            rules.setdefault(product_key, {"packages": {}})["packages"][pkg_id] = amount
+    return rules
+
+
+def _coupon_editor_menu(call, code):
+    coupon = get_coupons().get(code)
+    if coupon is None:
+        bot.answer_callback_query(call.id, "الكوبون غير موجود.", show_alert=True)
+        return
+    uid = call.from_user.id
+    store = get_store_data()
+    entries = []
+    for key, product in store.items():
+        entries.append((key, None, product.get("name", key)))
+        for pkg in product.get("packages", []):
+            entries.append((key, pkg["id"], product.get("name", key) + " — " + pkg.get("label", pkg["id"])))
+    admin_action_states[uid] = {"action": "coupon_rule_edit", "code": code, "entries": entries}
+    lines = [f"🎟 <b>تعديل كوبون {html.escape(code)}</b>", "أرسل رقم الاختيار | مبلغ الخصم. مثال: <code>3 | 200</code>.", "لحذف الخصم: <code>3 | حذف</code>. خصم الباقة يتقدم على خصم المنتج. صفر يستثني الباقة من خصم المنتج.", "أرسل /cancel للانتهاء."]
+    if "scoped_discounts" not in coupon:
+        lines.append("عند أول تعديل سيتم حفظ الخصومات الحالية لكل الباقات الموجودة؛ الباقات الجديدة لا تدخل تلقائياً.")
+    lines.append("لتخصيص الكوبون لعميل: <code>عميل | 123456</code>؛ لإلغاء التخصيص: <code>عميل | الكل</code>.")
+    lines.append(f"العميل المخصص: {coupon.get('allowed_user_id', 'الكل')}")
+    display_rules = coupon.get("scoped_discounts", _legacy_coupon_rules(coupon, store))
+    for i, (key, pkg, label) in enumerate(entries, 1):
+        product_rules = display_rules.get(key, {})
+        value = product_rules.get("default") if pkg is None else product_rules.get("packages", {}).get(pkg)
+        lines.append(f"{i}. {html.escape(str(label))} — {value if value is not None else '—'}")
+    send_chunked_messages(call.message.chat.id, "\n".join(lines))
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_coupon_edit")
+@safe_callback
+def handle_adm_coupon_edit(call):
+    if not is_admin(call.from_user.id):
+        return
+    codes = list(get_coupons())
+    admin_action_states[call.from_user.id] = {"action": "coupon_pick_edit", "codes": codes}
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for index, code in enumerate(codes):
+        markup.add(types.InlineKeyboardButton(str(code), callback_data=f"cpedit_pick_{index}"))
+    markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_view_coupons"))
+    bot.answer_callback_query(call.id)
+    safe_edit_message_text(call, "اختر الكوبون الذي تريد تعديله:", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("cpedit_pick_"))
+@safe_callback
+def handle_coupon_edit_pick(call):
+    if not is_admin(call.from_user.id):
+        return
+    state = admin_action_states.get(call.from_user.id, {})
+    index = int(call.data.rsplit("_", 1)[1])
+    codes = state.get("codes", [])
+    if state.get("action") != "coupon_pick_edit" or not 0 <= index < len(codes):
+        bot.answer_callback_query(call.id, "انتهت الجلسة.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    _coupon_editor_menu(call, codes[index])
+
 
 @bot.callback_query_handler(func=lambda c: c.data == "adm_coupon_create")
 @safe_callback
@@ -4048,8 +4140,10 @@ def handle_adm_customer_shortcut(call):
     if not is_admin(call.from_user.id):
         return
     target_id = int(call.data.replace("adm_cust_", ""))
-    report, _ = generate_customer_report_detailed(target_id)
+    report, found = generate_customer_report_detailed(target_id)
     markup = types.InlineKeyboardMarkup()
+    if found:
+        markup.add(types.InlineKeyboardButton("💬 مراسلة العميل", url=f"tg://user?id={found}"))
     markup.add(types.InlineKeyboardButton("🔙 رجوع", callback_data="adm_back_to_main"))
     bot.send_message(call.message.chat.id, report, reply_markup=markup)
 
@@ -4060,10 +4154,10 @@ def generate_customer_report_detailed(query):
 
     with database_connection() as conn:
         if query.isdigit():
-            target_uid = int(query)
-            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (target_uid,)).fetchone()
+            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (int(query),)).fetchone()
             if user_row:
                 user_record = dict(user_row)
+                target_uid = int(query)
         else:
             clean_u = query.lstrip("@").lower()
             user_row = conn.execute("SELECT * FROM users WHERE LOWER(username) = ?", (clean_u,)).fetchone()
@@ -4148,6 +4242,7 @@ def generate_customer_report_detailed(query):
     role = get_user_role(target_uid)
     badge = role_badge_display(role)
 
+    user_record = user_record or {}
     first_n = user_record.get("first_name") or "عميل"
     last_n = user_record.get("last_name") or ""
     full_name = f"{first_n} {last_n}".strip()
@@ -4182,7 +4277,7 @@ def generate_customer_report_detailed(query):
         "━━━━━━━━━━━━━━━━━━━\n"
         f"📋 <b>آخر الطلبات:</b>\n{history_text}"
     )
-    return report_text, True
+    return report_text, target_uid
 
 def generate_customer_report(user_id=None, username=None):
     query = str(user_id) if user_id is not None else (str(username) if username else "")
@@ -5612,6 +5707,68 @@ def handle_admin_text_inputs(message):
             )
         return
 
+    if action == "coupon_rule_edit":
+        if text.partition("|")[0].strip() == "عميل":
+            raw = text.partition("|")[2].strip()
+            if raw != "الكل" and (not raw.isdecimal() or int(raw) <= 0):
+                bot.reply_to(message, "أرسل معرف العميل الرقمي أو الكل.")
+                return
+            with _coupons_lock:
+                coupons = get_coupons()
+                coupon = coupons.get(state["code"])
+                if coupon is None:
+                    bot.reply_to(message, "الكوبون غير موجود.")
+                    return
+                if raw == "الكل":
+                    coupon.pop("allowed_user_id", None)
+                else:
+                    coupon["allowed_user_id"] = int(raw)
+                update_coupons(coupons)
+            bot.reply_to(message, "✅ تم حفظ تخصيص العميل.")
+            return
+        try:
+            number, sep, amount_text = text.partition("|")
+            if not sep:
+                raise ValueError()
+            index = int(number.strip()) - 1
+            entries = state["entries"]
+            if not 0 <= index < len(entries):
+                raise ValueError()
+            product, package, label = entries[index]
+            remove = amount_text.strip().lower() in ("حذف", "delete", "remove")
+            amount = Decimal("0") if remove else Decimal(amount_text.strip())
+            if not amount.is_finite() or amount < 0 or amount > Decimal("100000000"):
+                raise ValueError()
+        except (ValueError, ArithmeticError):
+            bot.reply_to(message, "⚠️ أرسل رقم الاختيار | مبلغ موجب أو حذف.")
+            return
+        with _coupons_lock:
+            coupons = get_coupons()
+            coupon = coupons.get(state["code"])
+            if coupon is None:
+                admin_action_states.pop(admin_id, None)
+                bot.reply_to(message, "الكوبون غير موجود.")
+                return
+            converting = "scoped_discounts" not in coupon
+            rules = coupon.setdefault("scoped_discounts", _legacy_coupon_rules(coupon, get_store_data()))
+            entry = rules.setdefault(product, {"packages": {}})
+            if package is None:
+                if remove:
+                    rules.pop(product, None)
+                else:
+                    entry["default"] = float(amount)
+                    if converting:
+                        entry["packages"] = {}
+            elif remove:
+                entry.setdefault("packages", {}).pop(package, None)
+                if "default" in entry:
+                    entry["packages"][package] = 0
+            else:
+                entry.setdefault("packages", {})[package] = float(amount)
+            update_coupons(coupons)
+        bot.reply_to(message, f"✅ تم تعديل {html.escape(str(label))}. يمكنك إرسال تعديل آخر أو /cancel.")
+        return
+
     if action == "create_coupon_step1":
         parts = [p.strip() for p in text.split(",")]
         if len(parts) < 3:
@@ -5619,9 +5776,14 @@ def handle_admin_text_inputs(message):
             return
 
         code = parts[0].upper()
+        if not code or code in get_coupons():
+            bot.reply_to(message, "الكود موجود بالفعل أو غير صالح. استخدم تعديل الكوبون.")
+            return
         influencer = parts[1]
         try:
             discount = float(parts[2].replace("ج", "").strip())
+            if not Decimal(str(discount)).is_finite() or discount <= 0:
+                raise ValueError()
         except ValueError:
             bot.reply_to(message, "⚠️ قيمة الخصم يجب أن تكون رقماً.")
             return
@@ -5662,6 +5824,7 @@ def handle_admin_text_inputs(message):
             return
 
         admin_action_states.pop(admin_id, None)
+        markup.add(types.InlineKeyboardButton("💬 مراسلة العميل", url=f"tg://user?id={found}"))
         markup.add(
             types.InlineKeyboardButton("🔍 بحث جديد", callback_data="adm_lookup_customer"),
             types.InlineKeyboardButton("🔙 رجوع للوحة الإدارة", callback_data="adm_back_to_main")
