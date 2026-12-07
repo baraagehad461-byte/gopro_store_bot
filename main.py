@@ -2028,6 +2028,10 @@ def apply_coupon_to_order(user_id, state, code, chat_id):
         bot.send_message(chat_id, "⚠️ كود الخصم غير صالح أو منتهي الصلاحية.\nيمكنك كتابة كود آخر أو إرسال /skip للمتابعة بدون كود.")
         return
 
+    if coupon.get("allowed_user_id") is not None and str(coupon["allowed_user_id"]) != str(user_id):
+        bot.send_message(chat_id, "⚠️ هذا الكوبون مخصص لعميل آخر. أرسل كود آخر أو /skip.")
+        return
+
     max_uses = coupon.get("max_uses", 999999)
     used_count = coupon.get("used_count", 0)
     if used_count >= max_uses:
@@ -3544,6 +3548,20 @@ def coupon_rule_value(coupon, product_key, package_key):
     return product.get("packages", {}).get(package_key, product.get("default"))
 
 
+def _legacy_coupon_rules(coupon, store):
+    rules = {}
+    for product_key, product in store.items():
+        if coupon.get("applicable_products") and product_key not in coupon["applicable_products"]:
+            continue
+        for pkg in product.get("packages", []):
+            pkg_id = pkg["id"]
+            if coupon.get("applicable_tiers") and f"{product_key}_{pkg_id}" not in coupon["applicable_tiers"]:
+                continue
+            amount = coupon.get("package_discounts", {}).get(pkg_id, coupon.get("fixed_discount") or 20)
+            rules.setdefault(product_key, {"packages": {}})["packages"][pkg_id] = amount
+    return rules
+
+
 def _coupon_editor_menu(call, code):
     coupon = get_coupons().get(code)
     if coupon is None:
@@ -3559,9 +3577,12 @@ def _coupon_editor_menu(call, code):
     admin_action_states[uid] = {"action": "coupon_rule_edit", "code": code, "entries": entries}
     lines = [f"🎟 <b>تعديل كوبون {html.escape(code)}</b>", "أرسل رقم الاختيار | مبلغ الخصم. مثال: <code>3 | 200</code>.", "لحذف الخصم: <code>3 | حذف</code>. خصم الباقة يتقدم على خصم المنتج. صفر يستثني الباقة من خصم المنتج.", "أرسل /cancel للانتهاء."]
     if "scoped_discounts" not in coupon:
-        lines.append("⚠️ أول تعديل يحوّل الكوبون لنظام الخصومات المحددة فقط. ستظل سجلات الاستخدام محفوظة.")
+        lines.append("عند أول تعديل سيتم حفظ الخصومات الحالية لكل الباقات الموجودة؛ الباقات الجديدة لا تدخل تلقائياً.")
+    lines.append("لتخصيص الكوبون لعميل: <code>عميل | 123456</code>؛ لإلغاء التخصيص: <code>عميل | الكل</code>.")
+    lines.append(f"العميل المخصص: {coupon.get('allowed_user_id', 'الكل')}")
+    display_rules = coupon.get("scoped_discounts", _legacy_coupon_rules(coupon, store))
     for i, (key, pkg, label) in enumerate(entries, 1):
-        product_rules = coupon.get("scoped_discounts", {}).get(key, {})
+        product_rules = display_rules.get(key, {})
         value = product_rules.get("default") if pkg is None else product_rules.get("packages", {}).get(pkg)
         lines.append(f"{i}. {html.escape(str(label))} — {value if value is not None else '—'}")
     send_chunked_messages(call.message.chat.id, "\n".join(lines))
@@ -5687,6 +5708,24 @@ def handle_admin_text_inputs(message):
         return
 
     if action == "coupon_rule_edit":
+        if text.partition("|")[0].strip() == "عميل":
+            raw = text.partition("|")[2].strip()
+            if raw != "الكل" and (not raw.isdecimal() or int(raw) <= 0):
+                bot.reply_to(message, "أرسل معرف العميل الرقمي أو الكل.")
+                return
+            with _coupons_lock:
+                coupons = get_coupons()
+                coupon = coupons.get(state["code"])
+                if coupon is None:
+                    bot.reply_to(message, "الكوبون غير موجود.")
+                    return
+                if raw == "الكل":
+                    coupon.pop("allowed_user_id", None)
+                else:
+                    coupon["allowed_user_id"] = int(raw)
+                update_coupons(coupons)
+            bot.reply_to(message, "✅ تم حفظ تخصيص العميل.")
+            return
         try:
             number, sep, amount_text = text.partition("|")
             if not sep:
@@ -5710,13 +5749,14 @@ def handle_admin_text_inputs(message):
                 admin_action_states.pop(admin_id, None)
                 bot.reply_to(message, "الكوبون غير موجود.")
                 return
-            rules = coupon.setdefault("scoped_discounts", {})
+            rules = coupon.setdefault("scoped_discounts", _legacy_coupon_rules(coupon, get_store_data()))
             entry = rules.setdefault(product, {"packages": {}})
             if package is None:
                 if remove:
                     rules.pop(product, None)
                 else:
                     entry["default"] = float(amount)
+                    entry["packages"] = {}
             elif remove:
                 entry.setdefault("packages", {}).pop(package, None)
                 if "default" in entry:
