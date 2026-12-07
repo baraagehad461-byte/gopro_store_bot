@@ -58,6 +58,35 @@ class AnnouncementManagerTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_rich_descriptions_survive_all_announcement_paths(self):
+        product = self.store["chatgpt"]
+        product["description_html"] = '<blockquote><i>تلخيص الملفات</i></blockquote>'
+        product["packages"][0]["description_html"] = '<s>قديم</s> <a href="https://example.com/?a=1&amp;b=2">اضغط هنا</a> <u>جديد</u>'
+        for text in (
+            self.manager.preview("product_available")[0],
+            self.manager.preview_product_details("chatgpt")[0],
+            self.manager.preview_package("chatgpt", "plus")[0],
+            self.manager.preview("purchase_success")[0],
+        ):
+            self.assertIn("<blockquote><i>تلخيص الملفات</i></blockquote>", text)
+            self.assertIn("<s>قديم</s>", text)
+            self.assertIn('<a href="https://example.com/?a=1&amp;b=2">اضغط هنا</a>', text)
+            self.assertIn("<u>جديد</u>", text)
+
+    def test_long_rich_description_closes_tags_and_escapes_plain_text(self):
+        product = self.store["chatgpt"]
+        product["description_html"] = "<blockquote>" + "😀" * 2000 + "</blockquote>"
+        product["packages"][0]["desc"] = "A < B & C"
+        text, _ = self.manager.preview_product_details("chatgpt")
+        self.assertIn("</blockquote>", text)
+        self.assertIn("A &lt; B &amp; C", text)
+
+    def test_invalid_link_scheme_not_published(self):
+        self.store["chatgpt"]["description_html"] = '<a href="javascript:alert(1)">click</a>'
+        text, _ = self.manager.preview_product_details("chatgpt")
+        self.assertNotIn("javascript:", text)
+        self.assertIn("click", text)
+
     def test_product_announcement_targets_both_and_uses_deep_link(self):
         results = self.manager.announce_product("chatgpt")
         self.assertEqual([item["target"] for item in results], ["group", "channel"])

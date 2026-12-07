@@ -11,7 +11,8 @@ import os
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+from html.parser import HTMLParser
 
 from telebot import types
 
@@ -66,6 +67,68 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     },
     "delivery_log": [],
 }
+
+
+
+class _RichLimiter(HTMLParser):
+    """Allow Telegram formatting and truncate visible UTF-16 text, never HTML tags."""
+    allowed = {"b", "i", "u", "s", "tg-spoiler", "code", "pre", "blockquote", "a"}
+
+    def __init__(self, limit):
+        super().__init__(convert_charrefs=True)
+        self.remaining = limit
+        self.parts = []
+        self.stack = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.allowed or self.remaining <= 0:
+            return
+        attrs = dict(attrs)
+        suffix = ""
+        if tag == "a":
+            url = attrs.get("href") or ""
+            try:
+                parsed = urlsplit(url)
+                if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or any(ord(c) < 32 for c in url):
+                    return
+            except ValueError:
+                return
+            suffix = ' href="' + html.escape(url, quote=True) + '"'
+        elif tag == "blockquote" and "expandable" in attrs:
+            suffix = " expandable"
+        if tag == "blockquote" and any(t == "blockquote" for t in self.stack):
+            return
+        self.parts.append(f"<{tag}{suffix}>")
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1] == tag:
+            self.parts.append(f"</{self.stack.pop()}>")
+
+    def handle_data(self, data):
+        count = 0
+        for char in data:
+            units = 2 if ord(char) > 65535 else 1
+            if units > self.remaining:
+                self.remaining = 0
+                break
+            self.remaining -= units
+            count += 1
+        self.parts.append(html.escape(data[:count]))
+
+    def result(self):
+        return "".join(self.parts) + "".join(f"</{tag}>" for tag in reversed(self.stack))
+
+
+def _limit_html(value, limit=3900):
+    parser = _RichLimiter(limit)
+    parser.feed(str(value))
+    parser.close()
+    return parser.result()
+
+
+class _Rich(str):
+    pass
 
 
 class AnnouncementManager:
@@ -215,7 +278,7 @@ class AnnouncementManager:
 
     @staticmethod
     def _format(template: str, values: Dict[str, Any]) -> str:
-        safe_values = {key: html.escape("" if value is None else str(value)) for key, value in values.items()}
+        safe_values = {key: str(value) if isinstance(value, _Rich) else html.escape("" if value is None else str(value)) for key, value in values.items()}
         return re.sub(
             r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}",
             lambda match: safe_values.get(match.group(1), match.group(0)),
@@ -316,14 +379,22 @@ class AnnouncementManager:
         return description_text
 
     @classmethod
+    def _record_details(cls, record, limit=1100):
+        record = record or {}
+        plain = cls._detail_text(record.get("desc") or record.get("description"))
+        rich = record.get("description_html")
+        description = _limit_html(rich, limit) if isinstance(rich, str) and rich else html.escape(plain)
+        features = cls._detail_text(record.get("features") or record.get("benefits"))
+        if features and features != plain:
+            description += ("\nالمميزات:\n" if description else "") + html.escape(features)
+        return _Rich(_limit_html(description, limit))
+
+    @classmethod
     def _package_summary_line(cls, package: Dict[str, Any]) -> str:
         label = str(package.get("label") or package.get("name") or "باقة").strip()
         price = str(package.get("retail_price") or package.get("price") or "يُحدد عند الطلب").strip()
-        lines = [f"• {label} — {price}"]
-        description = cls._combined_details(
-            package.get("desc") or package.get("description"),
-            package.get("features") or package.get("benefits"),
-        )
+        lines = [f"• {html.escape(label)} — {html.escape(price)}"]
+        description = cls._record_details(package, 650)
         if description:
             lines.append(f"  ✨ التفاصيل والمميزات: {description}")
         else:
@@ -331,9 +402,9 @@ class AnnouncementManager:
         duration = package.get("duration") or package.get("period") or package.get("validity")
         warranty = package.get("warranty") or package.get("guarantee")
         if duration:
-            lines.append(f"  ⏳ المدة: {duration}")
+            lines.append(f"  ⏳ المدة: {html.escape(str(duration))}")
         if warranty:
-            lines.append(f"  🛡️ الضمان: {warranty}")
+            lines.append(f"  🛡️ الضمان: {html.escape(str(warranty))}")
         return "\n".join(lines)
 
     def _product_data(self, product_key: str) -> Optional[Dict[str, Any]]:
@@ -349,14 +420,11 @@ class AnnouncementManager:
             price = packages[0].get("retail_price") or packages[0].get("price") or ""
         price = price or product.get("retail_price") or product.get("price") or "يُحدد عند الطلب"
         package_lines = [self._package_summary_line(package) for package in packages[:8]]
-        product_description = self._combined_details(
-            product.get("description"),
-            product.get("features") or product.get("benefits"),
-        )
+        product_description = self._record_details(product)
         return {
             "product_name": product.get("name") or product_key,
             "product_description": product_description or "لم تُضف تفاصيل ومميزات المنتج بعد.",
-            "packages_summary": "\n\n".join(package_lines) if package_lines else f"💰 السعر: {price}\nلا توجد باقات منفصلة لهذا المنتج.",
+            "packages_summary": _Rich(_limit_html("\n\n".join(package_lines), 2300)) if package_lines else _Rich(f"💰 السعر: {html.escape(str(price))}\nلا توجد باقات منفصلة لهذا المنتج."),
             "price": price,
             "availability": "متوفر الآن",
         }
@@ -377,10 +445,7 @@ class AnnouncementManager:
             raise ValueError("المنتج غير موجود في المتجر.")
         if not product.get("available", True):
             raise ValueError("هذا المنتج غير متاح حالياً ولا يمكن نشر إعلان شراء له.")
-        description = self._combined_details(
-            product.get("description"),
-            product.get("features") or product.get("benefits"),
-        ) or "لم تُضف تفاصيل ومميزات المنتج بعد."
+        description = self._record_details(product) or "لم تُضف تفاصيل ومميزات المنتج بعد."
         packages = self._available_packages(product)
         lines = [
             "🌟 <b>اكتشف منتجاً مميزاً في GoPro Store</b> 🌟",
@@ -388,7 +453,7 @@ class AnnouncementManager:
             f"🛍️ <b>{html.escape(str(product.get('name') or product_key))}</b>",
             "",
             "📝 <b>تفاصيل ومميزات المنتج:</b>",
-            html.escape(description[:1100]),
+            _limit_html(description, 1100),
             "",
             "📦 <b>الباقات والأسعار والتفاصيل:</b>",
         ]
@@ -397,12 +462,9 @@ class AnnouncementManager:
                 label = html.escape(str(package.get("label") or package.get("name") or "باقة"))
                 price = html.escape(str(package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"))
                 lines.append(f"🔹 <b>{label}</b> — <b>{price}</b>")
-                package_description = self._combined_details(
-                    package.get("desc") or package.get("description"),
-                    package.get("features") or package.get("benefits"),
-                )
+                package_description = self._record_details(package, 650)
                 if package_description:
-                    lines.append(f"   ✨ {html.escape(package_description[:650])}")
+                    lines.append(f"   ✨ {_limit_html(package_description, 650)}")
                 else:
                     lines.append("   ℹ️ لم تُضف تفاصيل ومميزات لهذه الباقة بعد.")
                 duration = package.get("duration") or package.get("period") or package.get("validity")
@@ -415,7 +477,7 @@ class AnnouncementManager:
             price = product.get("retail_price") or product.get("price")
             lines.append(f"🔹 السعر: <b>{html.escape(str(price or 'يُحدد عند الطلب'))}</b>")
         lines.extend(["", "⚡️ اختار الباقة المناسبة واطلب الآن من GoPro Store 💚"])
-        return "\n".join(lines)[:3900]
+        return _limit_html("\n".join(lines))
 
     def _package_details_text(self, product_key: str, package_id: str) -> str:
         store = self.get_store_data_fn() or {}
@@ -433,14 +495,8 @@ class AnnouncementManager:
             raise ValueError("هذه الباقة غير متاحة حالياً ولا يمكن نشر إعلان شراء لها.")
         product_name = html.escape(str(product.get("name") or product_key))
         package_name = html.escape(str(package.get("label") or package.get("name") or "الباقة"))
-        product_description = self._combined_details(
-            product.get("description"),
-            product.get("features") or product.get("benefits"),
-        )
-        package_description = self._combined_details(
-            package.get("desc") or package.get("description"),
-            package.get("features") or package.get("benefits"),
-        )
+        product_description = self._record_details(product)
+        package_description = self._record_details(package, 650)
         price = package.get("retail_price") or package.get("price") or "يُحدد عند الطلب"
         duration = package.get("duration") or package.get("period") or package.get("validity")
         warranty = package.get("warranty") or package.get("guarantee")
@@ -451,9 +507,9 @@ class AnnouncementManager:
             f"🎁 <b>{package_name}</b>",
         ]
         if product_description:
-            lines.extend(["", "✨ <b>عن المنتج ومميزاته:</b>", html.escape(product_description[:900])])
+            lines.extend(["", "✨ <b>عن المنتج ومميزاته:</b>", _limit_html(product_description, 900)])
         if package_description:
-            lines.extend(["", "📋 <b>تفاصيل الباقة ومميزاتها:</b>", html.escape(package_description[:1500])])
+            lines.extend(["", "📋 <b>تفاصيل الباقة ومميزاتها:</b>", _limit_html(package_description, 1500)])
         else:
             lines.extend(["", "📋 <b>تفاصيل الباقة:</b>", "لم تُضف مميزات تفصيلية لهذه الباقة بعد."])
         if duration:
@@ -466,7 +522,7 @@ class AnnouncementManager:
             "📦 <b>الحالة: متوفر الآن</b>",
             "⚡️ اطلب باقتك الآن من GoPro Store 💚",
         ])
-        return "\n".join(lines)[:3900]
+        return _limit_html("\n".join(lines))
 
     def announce_product_details(self, product_key: str, *, force: bool = False, test: bool = False) -> List[Dict[str, str]]:
         self._validate_kind("product_available")
@@ -492,12 +548,12 @@ class AnnouncementManager:
         text = self._format(template, values)
         extra = []
         if "{product_description}" not in template:
-            extra.extend(["", "📝 <b>تفاصيل ومميزات المنتج:</b>", html.escape(str(values["product_description"])[:1100])])
+            extra.extend(["", "📝 <b>تفاصيل ومميزات المنتج:</b>", _limit_html(values["product_description"], 1100)])
         if "{packages_summary}" not in template:
-            extra.extend(["", "📦 <b>الباقات المتاحة وتفاصيلها:</b>", html.escape(str(values["packages_summary"])[:2300])])
+            extra.extend(["", "📦 <b>الباقات المتاحة وتفاصيلها:</b>", _limit_html(values["packages_summary"], 2300)])
         if extra:
             text = text.rstrip() + "\n" + "\n".join(extra)
-        return text[:3900]
+        return _limit_html(text)
 
     def _purchase_announcement_text(self, order: Dict[str, Any]) -> Tuple[str, str]:
         store = self.get_store_data_fn() or {}
@@ -536,14 +592,8 @@ class AnnouncementManager:
             package.get("label") or package.get("name")
             if package else package_name_from_order
         ) or package_key or "باقة غير محددة"
-        package_description = self._combined_details(
-            (package or {}).get("desc") or (package or {}).get("description"),
-            (package or {}).get("features") or (package or {}).get("benefits"),
-        ) or "لم تُضف مميزات تفصيلية لهذه الباقة بعد."
-        product_description = self._combined_details(
-            product.get("description") if isinstance(product, dict) else "",
-            (product.get("features") or product.get("benefits")) if isinstance(product, dict) else "",
-        )
+        package_description = self._record_details(package, 1300) or "لم تُضف مميزات تفصيلية لهذه الباقة بعد."
+        product_description = self._record_details(product)
         duration = (package or {}).get("duration") or (package or {}).get("period") or (package or {}).get("validity") or "غير محددة"
         warranty = (package or {}).get("warranty") or (package or {}).get("guarantee") or "غير محدد"
         values = {
@@ -566,16 +616,16 @@ class AnnouncementManager:
         if "{amount}" not in template:
             extra.append(f"💰 <b>قيمة الطلب:</b> {html.escape(str(values['amount']))}")
         if "{package_description}" not in template:
-            extra.extend(["", "✨ <b>مميزات وتفاصيل الباقة:</b>", html.escape(str(values["package_description"])[:1300])])
+            extra.extend(["", "✨ <b>مميزات وتفاصيل الباقة:</b>", _limit_html(values["package_description"], 1300)])
         if "{product_description}" not in template and product_description:
-            extra.extend(["", "📝 <b>عن المنتج:</b>", html.escape(str(product_description)[:700])])
+            extra.extend(["", "📝 <b>عن المنتج:</b>", _limit_html(product_description, 700)])
         if "{package_duration}" not in template and duration != "غير محددة":
             extra.append(f"⏳ <b>مدة الاشتراك:</b> {html.escape(str(duration))}")
         if "{package_warranty}" not in template and warranty != "غير محدد":
             extra.append(f"🛡️ <b>الضمان:</b> {html.escape(str(warranty))}")
         if extra:
             text = text.rstrip() + "\n" + "\n".join(extra)
-        return text[:3900], product_key
+        return _limit_html(text), product_key
 
     def announce_product(self, product_key: str, *, force: bool = False, test: bool = False) -> List[Dict[str, str]]:
         self._validate_kind("product_available")

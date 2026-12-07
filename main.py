@@ -2905,7 +2905,7 @@ def _announcement_center_markup():
             types.InlineKeyboardButton("🔘 تعديل نص الزر", callback_data=f"ann_button:{kind}"),
         )
     markup.add(
-        types.InlineKeyboardButton(f"⏱ فترة إعلان المنتجات: {settings.get('product_interval_minutes', 60)} دقيقة", callback_data="ann_interval"),
+        types.InlineKeyboardButton(f"⏱ تكرار النشر: {settings.get('product_interval_minutes', 60)} دقيقة", callback_data="ann_interval"),
         types.InlineKeyboardButton("📦 اختيار المنتجات", callback_data="ann_products"),
     )
     markup.add(types.InlineKeyboardButton("📚 الإعلانات التفصيلية للمنتجات والباقات", callback_data="ann_detailed"))
@@ -3008,7 +3008,7 @@ def handle_announcement_admin_text(message, text):
             announcements.set_interval(int(clean))
             reply = f"✅ تم ضبط فترة نشر المنتجات على كل {int(clean)} دقيقة."
         elif action == "announcement_template":
-            announcements.set_template(state.get("kind"), text)
+            announcements.set_template(state.get("kind"), capture(message) if getattr(message, "entities", None) else text)
             reply = "✅ تم حفظ نص الإعلان. استخدم المعاينة للتأكد من شكله قبل الإرسال."
         else:
             announcements.set_button_text(state.get("kind"), text)
@@ -3134,7 +3134,7 @@ def handle_announcement_callbacks(call):
     if data == "ann_interval":
         admin_action_states[uid] = {"action": "announcement_interval"}
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, "⏱ أرسل فترة نشر إعلان المنتج بالدقائق (من 5 دقائق إلى 7 أيام). أرسل /cancel للإلغاء.")
+        bot.send_message(call.message.chat.id, "⏱ حدد كل كام دقيقة ينزل إعلان تلقائي حسب الوجهة المحددة.\nمثلاً: 5 = كل 5 دقائق، 30 = نصف ساعة، 60 = ساعة، 120 = ساعتين، 1440 = يوم.\nمن 5 إلى 10080 دقيقة. أرسل /cancel للإلغاء.")
         return
     if data == "ann_products":
         bot.answer_callback_query(call.id)
