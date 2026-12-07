@@ -64,6 +64,34 @@ class PackageDescriptionTestCase(unittest.TestCase):
         for f in PROTECTED_FILES:
             self.assertEqual(self.baseline_hashes[f], _sha256(os.path.join(REPO_ROOT, f)))
 
+    def test_checkout_cache_and_live_payment_policy(self):
+        from unittest.mock import patch
+        m = self.bot_main
+        user = 987654321
+        m._membership_cache.pop(user, None)
+        with patch.object(m, "is_admin", return_value=False), patch.object(
+            m.bot, "get_chat_member", return_value=py_types.SimpleNamespace(status="member")
+        ) as membership:
+            self.assertTrue(m.is_user_subscribed(user, cached_navigation=True))
+            self.assertTrue(m.is_user_subscribed(user, cached_navigation=True))
+            self.assertEqual(membership.call_count, 2)
+            self.assertTrue(m.is_user_subscribed(user))
+            self.assertEqual(membership.call_count, 4)
+            membership.return_value = py_types.SimpleNamespace(status="left")
+            self.assertFalse(m.is_user_subscribed(user))
+            self.assertNotIn(user, m._membership_cache)
+        self.assertIn("handle_buy_click", m._CHECKOUT_NAVIGATION_CALLBACKS)
+        self.assertIn("handle_use_coupon_click", m._CHECKOUT_NAVIGATION_CALLBACKS)
+        self.assertNotIn("handle_wallet_yes", m._CHECKOUT_NAVIGATION_CALLBACKS)
+
+    def test_wallet_read_optimization_matches_original_calculation(self):
+        m = self.bot_main
+        user = 987654322
+        for request in (None, 123):
+            expected = max(m.Decimal("0.0"), m.get_user_wallet_balance(user) -
+                           m.get_user_pending_wallet_usage(user, exclude_request_id=request))
+            self.assertEqual(m.get_user_available_wallet_balance(user, request), expected)
+
     def test_syntax_and_admin_menu_button(self):
         py_compile.compile(os.path.join(REPO_ROOT, "main.py"), doraise=True)
         kb = self.bot_main.build_admin_main_keyboard()
